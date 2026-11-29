@@ -346,6 +346,11 @@ impl Resolver {
         }
     }
 
+    /// 底层 HTTP 客户端（动态音源解析 / manifest 拉取复用同一探测与限制）。
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// 探测播放地址，返回第一个可用候选的（URL, 码率, 大小, 格式）。
     ///
     /// macOS 的 ATS 会拦截明文 HTTP，因此优先尝试 HTTPS。
@@ -354,8 +359,19 @@ impl Resolver {
     pub async fn probe_best(&self, url: &str) -> Result<(String, i64, i64, String), String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(rest) = url.strip_prefix("http://") {
-            candidates.push(format!("https://{}", rest));
-            candidates.push(url.to_string());
+            // 回环 / 本机地址不做 https 升级：明文桩与自托管回环服务被
+            // TLS 握手空等没有任何收益（生产远程地址行为不变）。
+            let host = rest.split(&[':', '/'][..]).next().unwrap_or("");
+            let loopback = host == "localhost"
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host.ends_with(".localhost");
+            if loopback {
+                candidates.push(url.to_string());
+            } else {
+                candidates.push(format!("https://{}", rest));
+                candidates.push(url.to_string());
+            }
         } else {
             candidates.push(url.to_string());
         }

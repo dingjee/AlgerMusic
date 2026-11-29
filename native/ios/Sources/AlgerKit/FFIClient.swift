@@ -14,10 +14,10 @@ public enum FFIClientError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .initFailed(let m): return "桥接初始化失败：\(m)"
+        case .initFailed(let m): return "Failed to initialize the bridge: \(m)"
         case .bridge(_, let m): return m
-        case .closed: return "桥接已关闭"
-        case .timeout(let m): return "请求超时：\(m)"
+        case .closed: return "The bridge has been closed"
+        case .timeout(let m): return "Request timed out: \(m)"
         }
     }
 }
@@ -83,7 +83,7 @@ final class FFIRegistry {
                 let e = dict["e"] as? [String: Any]
                 entry.continuation.resume(throwing: FFIClientError.bridge(
                     code: e?["code"] as? String ?? "Unknown",
-                    message: e?["message"] as? String ?? "未知错误"
+                    message: e?["message"] as? String ?? "Unknown error"
                 ))
             }
         } else if let event = dict["ev"] as? String {
@@ -180,7 +180,7 @@ public final class FFIClient: @unchecked Sendable {
             if let p = alger_ffi_last_error() {
                 reason = String(cString: p)
             } else {
-                reason = "未知原因"
+                reason = "Unknown reason"
             }
             throw FFIClientError.initFailed(reason)
         }
@@ -262,7 +262,7 @@ public final class FFIClient: @unchecked Sendable {
         handleLock.lock()
         let h = handle
         handleLock.unlock()
-        guard let h else { fatalError("FFIClient 已关闭") }
+        guard let h else { fatalError("FFIClient has been closed") }
         return UnsafeMutableRawPointer(h)
     }
 }

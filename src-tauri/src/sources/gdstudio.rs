@@ -16,6 +16,22 @@ use crate::cookie::encode_uri_component;
 
 const BASE: &str = "https://music-api.gdstudio.xyz/api.php";
 
+/// GD 音乐台 API 基地址。
+///
+/// 默认常量。**仅限 debug/test 构建**可经 `ALGER_GDSTUDIO_API_BASE` 指向
+/// 本地桩；release 永远使用生产常量（环境覆盖在发布版生效会把请求重定向
+/// 到错误主机，安全复核）。
+fn base() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(over) = std::env::var("ALGER_GDSTUDIO_API_BASE") {
+        let over = over.trim();
+        if !over.is_empty() {
+            return over.to_string();
+        }
+    }
+    BASE.to_string()
+}
+
 /// GD 音乐台支持的搜索源。
 /// `tidal` 等源在实测中返回 400，这里只保留实测可用的平台。
 const SEARCH_SOURCES: [&str; 2] = ["joox", "netease"];
@@ -30,7 +46,7 @@ async fn fetch_url(
 ) -> Result<ResolvedAudio, SourceError> {
     let url = format!(
         "{}?types=url&source={}&id={}&br={}",
-        BASE,
+        base(),
         source,
         encode_uri_component(id),
         br
@@ -104,7 +120,7 @@ pub async fn resolve_gdmusic(
     for source in SEARCH_SOURCES {
         let url = format!(
             "{}?types=search&source={}&name={}&count=10&pages=1",
-            BASE,
+            base(),
             source,
             encode_uri_component(&keyword)
         );

@@ -1,4 +1,4 @@
-name: AlgerMusicMinimal
+name: AlgerMusicFull
 options:
   bundleIdPrefix: com.alger.music
   createIntermediateGroups: true
@@ -19,11 +19,11 @@ settings:
     #   "No Account for Team" / "No Team Found in Archive"。
     DEVELOPMENT_TEAM: MFMGY838LG
     SWIFT_VERSION: "5.9"
-    CURRENT_PROJECT_VERSION: "5.2.0"
-    MARKETING_VERSION: "5.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "5.3.0"
 
 targets:
-  AlgerMusicMinimal:
+  AlgerMusicFull:
     type: application
     platform: iOS
     sources:
@@ -35,14 +35,15 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: 网易音乐
+        # 完整版安装身份与 Mini 独立
+        CFBundleDisplayName: Alger Music
         # **版本号必须引用构建变量**：Info.plist 是静态文件，写死会让
         # xcodebuild 的 CURRENT_PROJECT_VERSION 覆盖失效（TestFlight 构建号
         # 会被判重复）。
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
-        # 后台播放（妈妈版的核心体验：锁屏也能听）
+        # 后台播放（锁屏也能听）
         UIBackgroundModes:
           - audio
         # 下载目录在 Documents/Downloads → 「文件」App 里能看到
@@ -51,15 +52,30 @@ targets:
         # 第三方音源可能是 http（自用版再收紧）
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        # iPhone 方向行为保留现状（未声明该 key 时 UIKit 默认即竖屏 + 左右横屏，
+        # 不含竖屏倒置）。显式写出以防默认值漂移。
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # iPad 四方向（含竖屏倒置）：多任务（侧拉/分屏）要求支持全部四个方向。
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # 注意：**不得**设置 UIRequiresFullScreen —— 缺省即为 false，
+        # 设成 true 会禁止 iPad 侧拉/分屏多任务。此处有意留空。
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.alger.music.ios.minimal
+        PRODUCT_BUNDLE_IDENTIFIER: com.alger.music.ios.full
         CODE_SIGN_STYLE: Automatic
-        TARGETED_DEVICE_FAMILY: "1"
+        # 设备族：1=iPhone，2=iPad。同一 target 支持 iPhone+iPad（iPad 多任务）。
+        TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "5.2.0"
+        MARKETING_VERSION: "5.3.0"
         # 构建号默认 1；TestFlight 构建由脚本用 CURRENT_PROJECT_VERSION=… 覆盖
         #（App Store Connect 要求构建号递增）。
         CURRENT_PROJECT_VERSION: "1"
@@ -77,3 +93,34 @@ targets:
           CODE_SIGN_STYLE: Automatic
           CODE_SIGN_IDENTITY: ""
           DEVELOPMENT_TEAM: MFMGY838LG
+
+  # 隔离模拟器验收（2026-11-16 交接清单）：四页签英文、空态/设置页同一条
+  # Files 路径（无 Documents/Downloads 与容器路径）、前台投放自动出现、
+  # 排除边界、回前台重扫与重启扫描。只在模拟器跑，不进 TestFlight 归档。
+  AlgerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: ../UITests
+    dependencies:
+      - target: AlgerMusicFull
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alger.music.ios.full.uitests
+        TEST_TARGET_NAME: AlgerMusicFull
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  # 显式定义 schemes 后 xcodegen 不再自动为 target 生成 scheme——app 本身
+  # 的 scheme 必须补回（build-ios-testflight.sh 按 -scheme AlgerMusicFull 归档）。
+  AlgerMusicFull:
+    build:
+      targets:
+        AlgerMusicFull: all
+  AlgerAcceptance:
+    build:
+      targets:
+        AlgerMusicFull: all
+    test:
+      targets:
+        - AlgerUITests

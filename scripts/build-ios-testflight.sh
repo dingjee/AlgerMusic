@@ -14,10 +14,10 @@
 # 没有 API Key 时，产物 .ipa 可用 Transporter.app / Xcode Organizer 手动上传。
 #
 # 产物：
-#   .artifacts/ios-archive/AlgerMusicMinimal.xcarchive   归档
-#   .artifacts/ios-export/AlgerMusicMinimal.ipa           可上传的包
+#   .artifacts/ios-archive/AlgerMusicFull.xcarchive   归档
+#   .artifacts/ios-export/AlgerMusicFull.ipa           可上传的包
 #
-# 依赖：Xcode（含完整 Xcode）、xcodegen、已登录的 Apple ID（Team 9SVGN86A32）。
+# 依赖：Xcode（含完整 Xcode）、xcodegen、已登录的 Apple ID（Team MFMGY838LG）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -47,9 +47,10 @@ BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 # 签名团队：与 project.yml 的 DEVELOPMENT_TEAM 一致（导出选项要用）。
 TEAM_ID="${TEAM_ID:-MFMGY838LG}"
 APP_DIR="$ROOT/native/ios/App"
-PROJECT="$APP_DIR/AlgerMusicMinimal.xcodeproj"
+PROJECT="$APP_DIR/AlgerMusicFull.xcodeproj"
 ARCHIVE_DIR="$ROOT/.artifacts/ios-archive"
 EXPORT_DIR="$ROOT/.artifacts/ios-export"
+DERIVED_DIR="$ROOT/.artifacts/ios-testflight-derived"
 LOG="$ROOT/.artifacts/ios-testflight.log"
 mkdir -p "$ARCHIVE_DIR" "$EXPORT_DIR"
 
@@ -60,17 +61,19 @@ echo ">> 2/4 生成 Xcode 工程"
 xcodegen generate --spec "$APP_DIR/project.yml" --project "$APP_DIR"
 
 echo ">> 3/4 archive（Release，build ${BUILD_NUMBER}）"
-rm -rf "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive"
+rm -rf "$ARCHIVE_DIR/AlgerMusicFull.xcarchive"
 if [ "$NO_SIGN" -eq 1 ]; then
   # 未签名：只验证 Release 构建能过（**不可上传**）。
   set +e
   xcodebuild archive \
     -project "$PROJECT" \
-    -scheme AlgerMusicMinimal \
+    -scheme AlgerMusicFull \
     -configuration Release \
     -destination 'generic/platform=iOS' \
-    -archivePath "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive" \
+    -archivePath "$ARCHIVE_DIR/AlgerMusicFull.xcarchive" \
+    -derivedDataPath "$DERIVED_DIR" \
     CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+    DEVELOPMENT_TEAM="$TEAM_ID" \
     CODE_SIGNING_ALLOWED=NO \
     > "$LOG" 2>&1
   code=$?
@@ -81,19 +84,21 @@ if [ "$NO_SIGN" -eq 1 ]; then
     echo "完整日志：${LOG}" >&2
     exit "$code"
   fi
-  echo ">> 未签名归档就绪：${ARCHIVE_DIR}/AlgerMusicMinimal.xcarchive"
+  echo ">> 未签名归档就绪：${ARCHIVE_DIR}/AlgerMusicFull.xcarchive"
   echo ">> （未签名包不可上传；登录 Team 账号后重跑不带 --no-sign 即可导出 .ipa）"
   exit 0
 fi
 set +e
 xcodebuild archive \
   -project "$PROJECT" \
-  -scheme AlgerMusicMinimal \
+  -scheme AlgerMusicFull \
   -configuration Release \
   -destination 'generic/platform=iOS' \
-  -archivePath "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive" \
+  -archivePath "$ARCHIVE_DIR/AlgerMusicFull.xcarchive" \
+  -derivedDataPath "$DERIVED_DIR" \
   -allowProvisioningUpdates \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
   > "$LOG" 2>&1
 code=$?
 set -e
@@ -102,6 +107,13 @@ if [ "$code" -ne 0 ]; then
   grep -E "error:|Provisioning|Signing|requires a development team|No profiles" "$LOG" | sort -u | head -12 >&2
   echo "完整日志：${LOG}" >&2
   exit "$code"
+fi
+
+APP_PLIST="$ARCHIVE_DIR/AlgerMusicFull.xcarchive/Products/Applications/AlgerMusicFull.app/Info.plist"
+ARCHIVED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PLIST")"
+if [ "$ARCHIVED_BUNDLE_ID" != "com.alger.music.ios.full" ]; then
+  echo "错误：归档 Bundle ID 为 ${ARCHIVED_BUNDLE_ID}，拒绝导出或上传。" >&2
+  exit 1
 fi
 
 echo ">> 4/4 导出 .ipa（app-store-connect）"
@@ -125,10 +137,10 @@ cat > "$EXPORT_PLIST" <<EOF
 </plist>
 EOF
 
-rm -f "$EXPORT_DIR/AlgerMusicMinimal.ipa"
+rm -f "$EXPORT_DIR/AlgerMusicFull.ipa"
 set +e
 xcodebuild -exportArchive \
-  -archivePath "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive" \
+  -archivePath "$ARCHIVE_DIR/AlgerMusicFull.xcarchive" \
   -exportPath "$EXPORT_DIR" \
   -exportOptionsPlist "$EXPORT_PLIST" \
   -allowProvisioningUpdates \
@@ -141,7 +153,7 @@ if [ "$code" -ne 0 ]; then
   exit "$code"
 fi
 
-IPA="$EXPORT_DIR/AlgerMusicMinimal.ipa"
+IPA="$EXPORT_DIR/AlgerMusicFull.ipa"
 [ -f "$IPA" ] || { echo "产物缺失：${IPA}" >&2; exit 1; }
 echo ">> .ipa 就绪：${IPA}（构建号 ${BUILD_NUMBER}）"
 
@@ -157,6 +169,7 @@ if [ "$UPLOAD" -eq 1 ]; then
     -t ios \
     --apiKey "$ASC_KEY_ID" \
     --apiIssuer "$ASC_ISSUER_ID" \
+    --p8-file-path "$ASC_KEY_PATH" \
     > "$LOG.upload" 2>&1
   code=$?
   set -e
@@ -165,7 +178,7 @@ if [ "$UPLOAD" -eq 1 ]; then
     tail -n 20 "$LOG.upload" >&2
     exit "$code"
   fi
-  echo ">> 上传成功（到 App Store Connect → TestFlight → 内部测试构建）"
+  echo ">> 上传成功（到对应的 App Store Connect 应用 → TestFlight 查看）"
 else
   echo ">> 未上传：用 Transporter.app 打开 ${IPA}，或加 --upload 并提供 ASC API Key"
 fi

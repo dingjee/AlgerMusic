@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# iOS 极简版（妈妈版）构建 / 安装脚本。
+# iOS 完整版构建 / 安装脚本。
 #
 # 用法：
 #   sh scripts/build-ios-app.sh                 # 模拟器 Debug 构建（不签名）
@@ -9,7 +9,7 @@
 # 流程：
 #   1. 构建 FFI xcframework（macOS / iOS 真机 / 模拟器 slice）；
 #   2. xcodegen 生成工程（project.yml 是唯一真源，生成的 .xcodeproj 不入库）；
-#   3. xcodebuild 构建（模拟器不带签名；真机走 Team 9SVGN86A32 自动签名）；
+#   3. xcodebuild 构建（模拟器不带签名；真机走 Team MFMGY838LG 自动签名）；
 #   4. --install 用 devicectl 装到已连接的真机。
 #
 # 日志：.artifacts/ios-app-build.log；退出码取自真实构建命令。
@@ -40,7 +40,7 @@ mkdir -p "$ROOT/.artifacts"
 LOG="$ROOT/.artifacts/ios-app-build.log"
 
 APP_DIR="$ROOT/native/ios/App"
-PROJECT="$APP_DIR/AlgerMusicMinimal.xcodeproj"
+PROJECT="$APP_DIR/AlgerMusicFull.xcodeproj"
 
 echo ">> 1/3 构建 FFI xcframework"
 sh "$ROOT/scripts/build-ios-ffi.sh" all
@@ -54,7 +54,7 @@ case "$MODE" in
   sim)
     xcodebuild build \
       -project "$PROJECT" \
-      -scheme AlgerMusicMinimal \
+      -scheme AlgerMusicFull \
       -configuration Debug \
       -destination 'generic/platform=iOS Simulator' \
       -derivedDataPath "$ROOT/.artifacts/ios-app-derived" \
@@ -67,7 +67,7 @@ case "$MODE" in
   device)
     xcodebuild build \
       -project "$PROJECT" \
-      -scheme AlgerMusicMinimal \
+      -scheme AlgerMusicFull \
       -configuration Debug \
       -destination 'generic/platform=iOS' \
       -derivedDataPath "$ROOT/.artifacts/ios-app-derived" \
@@ -90,9 +90,9 @@ fi
 
 APP_PATH="$ROOT/.artifacts/ios-app-derived/Build/Products"
 if [ "$MODE" = "sim" ]; then
-  APP_PATH="$APP_PATH/Debug-iphonesimulator/AlgerMusicMinimal.app"
+  APP_PATH="$APP_PATH/Debug-iphonesimulator/AlgerMusicFull.app"
 else
-  APP_PATH="$APP_PATH/Debug-iphoneos/AlgerMusicMinimal.app"
+  APP_PATH="$APP_PATH/Debug-iphoneos/AlgerMusicFull.app"
 fi
 [ -d "$APP_PATH" ] || { echo "产物缺失：$APP_PATH" >&2; exit 1; }
 echo ">> 产物：$APP_PATH"

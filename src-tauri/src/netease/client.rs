@@ -19,6 +19,35 @@ pub const EAPI_DOMAIN: &str = "https://interface.music.163.com";
 /// EAPI 备用域名（上游新版配置）。
 pub const EAPI_DOMAIN_PC: &str = "https://interfacepc.music.163.com";
 
+/// 域名解析：默认常量。
+///
+/// **仅限 debug/test 构建**可经环境变量指向本地桩（`ALGER_NETEASE_*`）；
+/// release 永远使用生产常量——环境覆盖在发布版生效会把真实账号请求与
+/// Cookie 重定向到错误主机（安全复核）。
+fn resolve_domain(default: &'static str, env_key: &str) -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(over) = std::env::var(env_key) {
+        let over = over.trim();
+        if !over.is_empty() {
+            return over.to_string();
+        }
+    }
+    let _ = env_key;
+    default.to_string()
+}
+
+fn domain() -> String {
+    resolve_domain(DOMAIN, "ALGER_NETEASE_DOMAIN")
+}
+
+fn eapi_domain() -> String {
+    resolve_domain(EAPI_DOMAIN, "ALGER_NETEASE_EAPI_DOMAIN")
+}
+
+fn eapi_domain_pc() -> String {
+    resolve_domain(EAPI_DOMAIN_PC, "ALGER_NETEASE_EAPI_DOMAIN_PC")
+}
+
 const UA_WEAPI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
 const UA_EAPI: &str = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
 
@@ -109,7 +138,7 @@ impl NeteaseClient {
         }
         let enc = weapi_encrypt(&payload);
         let cookie_header = cookie_obj_to_string(&cookie.processed_cookie());
-        let url = format!("{}/weapi/{}", DOMAIN, &uri[5..]);
+        let url = format!("{}/weapi/{}", domain(), &uri[5..]);
         self.post_form(
             &url,
             &[("params", &enc.params), ("encSecKey", &enc.enc_sec_key)],
@@ -135,7 +164,7 @@ impl NeteaseClient {
             );
         }
         let params = eapi_encrypt(uri, &payload);
-        let url = format!("{}/eapi/{}", EAPI_DOMAIN, &uri[5..]);
+        let url = format!("{}/eapi/{}", eapi_domain(), &uri[5..]);
         self.post_form(&url, &[("params", &params)], &cookie_header, UA_EAPI, None)
             .await
     }
@@ -158,7 +187,7 @@ impl NeteaseClient {
                     );
                 }
                 let params = crate::crypto::eapi_encrypt(uri, &payload);
-                let url = format!("{}/eapi/{}", EAPI_DOMAIN_PC, &uri[5..]);
+                let url = format!("{}/eapi/{}", eapi_domain_pc(), &uri[5..]);
                 match self
                     .post_form(&url, &[("params", &params)], &cookie_header, UA_EAPI, None)
                     .await

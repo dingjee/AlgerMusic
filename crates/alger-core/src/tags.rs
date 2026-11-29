@@ -187,6 +187,9 @@ fn with_safe_write(
     let _ = std::fs::remove_file(&tmp);
 
     // 复制原文件（保留权限与扩展属性）
+    // iOS 不允许 fork/exec（App Store 限制）：跳过 `cp`，直接用
+    // `fs::copy`（只保留权限位；iOS 上没有 Finder 标签需要保留）。
+    #[cfg(not(target_os = "ios"))]
     let copied = std::process::Command::new("cp")
         .arg("-p")
         .arg(path)
@@ -194,6 +197,8 @@ fn with_safe_write(
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    #[cfg(target_os = "ios")]
+    let copied = false;
     if !copied {
         std::fs::copy(path, &tmp).map_err(|e| TagError::Write {
             path: path.display().to_string(),
@@ -256,7 +261,10 @@ const MB_UFID_OWNER: &str = "http://musicbrainz.org";
 /// 协议行上限 8 MiB，base64 会膨胀约 4/3，因此原始图片上限取 4 MiB，
 /// 保证编码后仍在限额内。超过上限的封面 **读取时** 明确报错，
 /// 不会被截断、压缩或悄悄丢弃。
-const MAX_ARTWORK_BYTES: usize = 4 * 1024 * 1024;
+///
+/// 封面 **下载** 侧复用同一上限（见 `crate::artwork`），避免
+/// 「写得进去、读不回来」。
+pub const MAX_ARTWORK_BYTES: usize = 4 * 1024 * 1024;
 
 /// 标准标识字段（ISRC / MusicBrainz / 日期）——写后重读校验用。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+use crate::artwork::{self, CoverRequest};
 use crate::download::{detect_extension, guess_extension, sanitize_filename, unique_path};
 
 /// 单个下载任务的状态：`queued` / `running` / `done` / `failed`。
@@ -24,7 +25,7 @@ pub const STATUS_DONE: &str = "done";
 pub const STATUS_FAILED: &str = "failed";
 
 /// 持久化的下载任务。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DlTask {
     /// 网易云歌曲 ID。
@@ -60,6 +61,27 @@ pub struct DlTask {
     /// 重新下载（见 `run` 的 intent 恢复分支）。
     #[serde(default)]
     pub digest: String,
+    /// 封面图片地址（**opt-in**；iOS 下载链路专用）。
+    ///
+    /// `None` = 不做封面嵌入（macOS / Tauri 的既有行为，完全不变）。
+    /// 旧记录没有该字段 → `None`（旧 JSON 能读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+    /// 专辑 id（封面来源；仅作可追溯，实际取图走 `artwork_url`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_album_id: Option<i64>,
+    /// 封面嵌入失败的原因（**音频照常交付**，这里只是让失败可见）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_error: Option<String>,
+}
+
+/// 入队选项（**把新增的 opt-in 字段封装起来**，保留既有 `enqueue` 签名）。
+///
+/// 默认值 = 既有行为（不嵌封面）。
+#[derive(Debug, Clone, Default)]
+pub struct DlEnqueueOptions {
+    /// 封面嵌入请求；`None` = 不嵌封面。
+    pub artwork: Option<CoverRequest>,
 }
 
 impl DlTask {
@@ -434,6 +456,9 @@ impl DlQueue {
             "createdAt": task.created_at,
             "updatedAt": task.updated_at,
             "targets": task.targets,
+            "artworkUrl": task.artwork_url,
+            "artworkAlbumId": task.artwork_album_id,
+            "artworkError": task.artwork_error,
         });
         (self.sink)(serde_json::json!({ "ev": "dl", "p": payload }));
     }
@@ -532,6 +557,14 @@ impl DlQueue {
                 if task.digest.is_empty() {
                     task.digest = old.digest.clone();
                 }
+                // 封面请求同理：新登记没带封面时保留旧记录里的
+                // （重试 / 再次入队不得把已选的封面丢掉）。
+                if task.artwork_url.is_none() {
+                    task.artwork_url = old.artwork_url.clone();
+                }
+                if task.artwork_album_id.is_none() {
+                    task.artwork_album_id = old.artwork_album_id;
+                }
             }
             // 同 id 重入 **保持原位置**（任务顺序稳定，审查 E1-10）
             match old_index {
@@ -566,6 +599,10 @@ impl DlQueue {
     }
 
     /// 入队并开始下载（内部完成音源 URL 之后的 HTTP 下载环节）。
+    ///
+    /// **既有 API 保持不变**：不带任何 opt-in 字段 → 行为与旧版完全一致
+    /// （不嵌封面）。需要嵌封面的调用方用
+    /// [`Self::enqueue_with_options`]。
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         self: &Arc<Self>,
@@ -578,6 +615,38 @@ impl DlQueue {
         dir: &Path,
         source: Option<String>,
         targets: Vec<String>,
+    ) -> Result<String, String> {
+        self.enqueue_with_options(
+            id,
+            name,
+            artist,
+            album,
+            duration_ms,
+            url,
+            dir,
+            source,
+            targets,
+            DlEnqueueOptions::default(),
+        )
+    }
+
+    /// 入队并开始下载（带 **opt-in 选项**）。
+    ///
+    /// `options.artwork` 为 `Some` 时：音频 **落位前** 会把封面嵌入文件
+    /// （见 [`Self::run`]）；为 `None` 时行为与旧版完全一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_options(
+        self: &Arc<Self>,
+        id: i64,
+        name: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: i64,
+        url: &str,
+        dir: &Path,
+        source: Option<String>,
+        targets: Vec<String>,
+        options: DlEnqueueOptions,
     ) -> Result<String, String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("创建下载目录失败（{}）：{}", dir.display(), e))?;
@@ -597,6 +666,7 @@ impl DlQueue {
             }
         }
         let spawned = (|| -> Result<(), String> {
+            let artwork = options.artwork;
             let task = DlTask {
                 id,
                 name: name.to_string(),
@@ -613,6 +683,9 @@ impl DlQueue {
                 updated_at: crate::now_millis(),
                 targets,
                 digest: String::new(),
+                artwork_url: artwork.as_ref().and_then(|a| a.url.clone()),
+                artwork_album_id: artwork.as_ref().and_then(|a| a.album_id),
+                artwork_error: None,
             };
             self.reserve(task)?;
             let queue = Arc::clone(self);
@@ -622,7 +695,7 @@ impl DlQueue {
             let artist = artist.to_string();
             // 独立 tokio 任务执行；结果通过 mutate 写回并持久化
             tokio::spawn(async move {
-                queue.run(id, &name, &artist, &url, &dir).await;
+                queue.run(id, &name, &artist, &url, &dir, artwork).await;
             });
             Ok(())
         })();
@@ -632,7 +705,15 @@ impl DlQueue {
         spawned.map(|_| "queued".to_string())
     }
 
-    async fn run(self: Arc<Self>, id: i64, name: &str, artist: &str, url: &str, dir: &Path) {
+    async fn run(
+        self: Arc<Self>,
+        id: i64,
+        name: &str,
+        artist: &str,
+        url: &str,
+        dir: &Path,
+        artwork: Option<CoverRequest>,
+    ) {
         // 本进程在途标记：任务结束（成功/失败/取消）时释放，允许再次入队。
         struct ActiveGuard {
             queue: Arc<DlQueue>,
@@ -832,6 +913,44 @@ impl DlQueue {
             return self.fail(id, "下载到的不是音频（返回了网页/JSON）".into(), Some(&tmp));
         }
 
+        // —— 封面嵌入（opt-in；失败 **不影响音频交付**）——
+        //
+        // 顺序纪律（纵切要求）：
+        // - **网络字节数已在上方校验**（声明长度 vs 实际收到）；
+        // - 封面嵌在 **临时文件** 上、**发布（落位）与哈希之前**：
+        //   嵌入会改变文件内容，所以内容摘要与最终长度必须在嵌入
+        //   **之后** 计算 —— 否则「已哈希的文件」会被事后修改，
+        //   断点恢复的「同大小 + 同摘要」校验就失效了；
+        // - 绝不「先发布再改已哈希文件」。
+        if let Some(request) = artwork.as_ref() {
+            match self.embed_artwork(&tmp, request).await {
+                Ok(outcome) => {
+                    let note = match outcome {
+                        artwork::EmbedOutcome::Embedded => "已嵌入封面",
+                        artwork::EmbedOutcome::KeptExisting => "保留原有封面",
+                    };
+                    eprintln!("alger-core: 下载 {} {}", id, note);
+                    self.mutate(id, |t| t.artwork_error = None);
+                }
+                Err(e) => {
+                    // 封面拿不到 / 坏图 / 容器不支持 → 音频照常交付。
+                    eprintln!("alger-core: 下载 {} 封面嵌入失败：{}", id, e);
+                    self.mutate(id, |t| t.artwork_error = Some(e));
+                }
+            }
+        }
+
+        // 最终文件长度（**嵌入封面之后**的真实长度）：断点恢复按它校验。
+        let final_len = match std::fs::metadata(&tmp) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                return self.fail(id, format!("读取落盘文件大小失败：{}", e), Some(&tmp));
+            }
+        };
+        if final_len == 0 {
+            return self.fail(id, "落盘文件为空".into(), Some(&tmp));
+        }
+
         // 内容摘要（审查 E1-6）：与 path + 大小一起构成「这份文件确实是
         // 我们落位的那份」的凭据；崩溃恢复时据此拒绝同大小的无关文件。
         let digest = match file_digest(&tmp) {
@@ -850,8 +969,10 @@ impl DlQueue {
         if self
             .mutate(id, |t| {
                 t.path = planned.to_string_lossy().to_string();
-                t.downloaded = downloaded;
-                t.total = if total > 0 { total } else { downloaded };
+                // 大小按 **最终文件长度** 记录（嵌封面后文件变长）：
+                // 断点恢复按「路径 + 大小 + 摘要」校验落位文件。
+                t.downloaded = final_len;
+                t.total = final_len;
                 t.digest = digest.clone();
             })
             .is_none()
@@ -868,13 +989,31 @@ impl DlQueue {
 
         // done：mutate 内部先落盘成功后才会发 done 事件（R2）
         self.mutate(id, |t| {
-            t.downloaded = downloaded;
-            t.total = if total > 0 { total } else { downloaded };
+            t.downloaded = final_len;
+            t.total = final_len;
             t.status = STATUS_DONE.into();
             t.error = None;
             t.path = final_target.to_string_lossy().to_string();
             t.digest = digest.clone();
         });
+    }
+
+    /// 下载封面并嵌入临时文件（**尽力而为**：失败只记录，不阻断交付）。
+    async fn embed_artwork(
+        &self,
+        tmp: &Path,
+        request: &CoverRequest,
+    ) -> Result<artwork::EmbedOutcome, String> {
+        if !request.has_url() {
+            // 只有 album id：队列层没有网易客户端，解析不出图片地址 →
+            // 按「无封面」处理（音频照常交付）。
+            return Err("封面请求没有图片地址".into());
+        }
+        let url = request.url.clone().unwrap_or_default();
+        let bytes = artwork::fetch_artwork(&self.http, &url, artwork::MAX_ARTWORK_BYTES).await?;
+        // 标签内核按 **内容签名** 探测容器（扩展名不可信），因此临时文件
+        // 不需要改扩展名；嵌入只改标签区，**不转码**。
+        artwork::embed_artwork_if_absent(tmp, &bytes).map_err(|e| format!("{}", e))
     }
 
     /// 落位必须发生在 **准确的 planned path**（不覆盖已有文件）。
@@ -1299,6 +1438,7 @@ mod tests {
                 updated_at: 1,
                 targets: vec!["morning".into(), "netease:99".into()],
                 digest: String::new(),
+                ..Default::default()
             }],
         };
         std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
@@ -1336,6 +1476,7 @@ mod tests {
                     updated_at: 1,
                     targets: Vec::new(),
                     digest: String::new(),
+                    ..Default::default()
                 },
                 DlTask {
                     id: 2,
@@ -1353,6 +1494,7 @@ mod tests {
                     updated_at: 1,
                     targets: vec!["quiet".into()],
                     digest: String::new(),
+                    ..Default::default()
                 },
             ],
         };
@@ -1387,6 +1529,7 @@ mod tests {
                 updated_at: 1,
                 targets: vec!["慢慢醒来".into(), "netease:123456".into()],
                 digest: String::new(),
+                ..Default::default()
             }],
         };
         std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
@@ -1470,6 +1613,7 @@ mod tests {
             updated_at: 1,
             targets: targets.into_iter().map(str::to_string).collect(),
             digest: String::new(),
+            ..Default::default()
         };
         q.reserve(task(vec!["歌单A", "netease:1"])).unwrap();
         // 第一个任务标记失败后带新目标重入
@@ -1512,6 +1656,7 @@ mod tests {
                 updated_at: 1,
                 targets: vec!["歌单A".into()],
                 digest: String::new(),
+                ..Default::default()
             })
             .expect_err("落盘失败时 reserve 必须上抛");
         assert!(err.contains("任务未启动"), "错误需说明任务未启动：{}", err);
@@ -1559,6 +1704,7 @@ mod tests {
                     updated_at: now,
                     targets: Vec::new(),
                     digest: String::new(),
+                    ..Default::default()
                 })
                 .collect();
             drop(guard);
@@ -1583,6 +1729,7 @@ mod tests {
             updated_at: 1,
             targets: targets.into_iter().map(str::to_string).collect(),
             digest: String::new(),
+            ..Default::default()
         }
     }
 
@@ -1702,6 +1849,7 @@ mod tests {
             updated_at: 1,
             targets: vec!["keep-me".into()],
             digest: String::new(),
+            ..Default::default()
         };
         std::fs::write(
             &path,
@@ -1751,6 +1899,7 @@ mod tests {
             updated_at: 1,
             targets: vec!["p1".into()],
             digest: String::new(),
+            ..Default::default()
         };
         std::fs::write(
             dir.join("downloads.json"),
@@ -1879,6 +2028,7 @@ mod tests {
                 updated_at: 1,
                 targets: vec![],
                 digest,
+                ..Default::default()
             };
             std::fs::write(
                 qdir.join("downloads.json"),
@@ -2503,6 +2653,7 @@ mod tests {
                 targets: vec!["p".into()],
                 // 摘要属于另一份内容 → 与磁盘上的文件不匹配
                 digest: "0123456789abcdef".into(),
+                ..Default::default()
             };
             std::fs::write(
                 qdir.join("downloads.json"),
@@ -2732,6 +2883,7 @@ mod tests {
                 updated_at: 1,
                 targets: vec!["p".into()],
                 digest: String::new(), // 升级前记录：无摘要
+                ..Default::default()
             };
             std::fs::write(
                 qdir.join("downloads.json"),

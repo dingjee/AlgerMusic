@@ -1256,3 +1256,383 @@ scripts/build-ios.sh --install  # 构建 + 安装到已连接的真机（devicec
     （不在「文件」App 暴露）。
   - iOS 强调色由 UIKit 系统动态色解析（`src-tauri/src/theme.rs` 的 `target_os = "ios"` 分支），
     与 macOS 的 `NSColor.controlAccentColor` 分平台实现，互不影响。
+
+## iOS 分支与 TestFlight 身份
+
+| 分支 | 桌面显示名 | Bundle ID | App Store Connect |
+|---|---|---|---|
+| `ios/full` | Alger Music | `com.alger.music.ios.full` | 独立应用记录，建议 SKU `alger-music-ios-full` |
+| `ios/mini` | Alger Music Mini | `com.alger.music.ios.minimal` | 沿用 Mini 的应用记录及测试组 |
+
+两款使用同一签名团队 `MFMGY838LG`。从各自分支运行 `sh scripts/build-ios-testflight.sh`，
+归档和导出产物分别叫 `AlgerMusicFull` 和 `AlgerMusicMinimal`。首次上传完整版前，
+先在 App Store Connect 创建对应的新应用记录。两款能装在同一部设备上，
+各自持有设置、登录状态和下载目录。旧版容器数据不会自动迁往完整版。
+
+完整版通过「Settings → Music Folders」，Mini 通过「已下载 → 音乐文件夹」
+关联系统「文件」中的目录。曲目直接从目录播放，移动限定在该授权文件夹内。
+删除原文件前需要确认。取消关联只移除应用的目录记录，保留原文件。
+
+## iOS 完整版 · 阶段 1 进度（2026-11-15）
+
+单一完整版计划（`AlgerMusic-iOS-Implementation-Plan.md`）第 1 阶段已在
+`native/ios/` 落地；安装身份、签名、数据路径不变（仍为
+`com.alger.music.ios.minimal` / Team `MFMGY838LG` / `ContainerPaths`）。
+旧「极简版」使命由完整版计划覆盖，`native/ios/AGENTS.md` 已同步改写。
+
+**已落地**：
+
+- 免登录离线启动：`AppModel.bootstrap` 先扫本机曲库并置 `isReady`，再连
+  桥接（可失败可重试，超时不挡本地首页）；未登录 / 断网 / 桥接失败都能进
+  App 浏览并播放本地文件。
+- 四页签（发现 / 媒体库 / 收藏 / 搜索）各自保留导航栈；设置从媒体库进入；
+  发现 / 收藏按登录与联网状态给可行动提示（登录按钮 / 重试连接 / 断网说明），
+  未接入能力以「后续版本提供」空态呈现，无假数据。
+- 本机曲库 `LocalLibraryStore`：直接扫 `Documents/Downloads/` 音频文件，
+  优先复用下载队列已完成任务的元数据（按路径匹配 → 歌曲 id），否则按
+  Rust 命名约定 `艺人 - 歌名.ext` 解析文件名；队列清空 / 桥接不可用仍可播。
+- 分区搜索：本机结果实时过滤在上，网络结果（现有 `net.search` 歌曲接口）
+  在下独立加载 / 报错 / 可重试；断网明确标注且本机区不受影响；过期响应
+  按代数丢弃；恢复联网自动重跑失败的搜索。
+- 迷你播放条（曲目区按钮「打开正在播放」+ 独立播放/暂停按钮，sheet 展开
+  时保留等高占位）+「正在播放」原生 SwiftUI sheet（顶部横杆为 ≥44pt 的
+  原生按钮「收起正在播放」+ 系统下拉；收起后页签 / 页面 / 滚动位置保留）。
+- `PlayerController` 增加注入式音源解析钩子（`remoteSourceResolver`）与
+  `seek`：点网络曲目立即入队（迷你条先出现），解析落地后出声；解析期间
+  切歌丢弃过期音源。未登录时远端曲目给出可重试错误提示。
+- `NetworkMonitor`（NWPathMonitor，仅 `.unsatisfied` 视为离线），提供
+  `setTestOverride` 供测试注入；状态变化转发给 AppModel 观察者。
+- 界面显示名改为完整版命名 `Alger Music`（Info.plist 变量引用不变）。
+
+**检查**：
+
+- `sh scripts/test-ios-swift.sh`：23 用例全部通过（新增 LocalLibraryStore
+  7 例、NetworkMonitor 3 例；既有 FFIClient / 登录 Cookie 回归未破坏；
+  登录修复 `MUSIC_U=值` 交接与重试逻辑原样保留）。
+- `sh scripts/build-ios-app.sh sim`：iOS 模拟器构建通过。
+- 模拟器冷启动直接进入「发现」，四个页签按预期排列。
+- 独立 XCUITest 通过：未登录的测试实例从媒体库播放本地音频夹具，点迷你
+  播放条打开「正在播放」，点按或下拉横杆后回到媒体库。
+
+**留给阶段 2+**：下载中心 UI 与角标（`dl.*` 已接通但入口仍在媒体库列表）、
+下载 / 收听历史与保留策略、发现 / 收藏真实网络内容、歌单专辑艺人搜索分区、
+歌词与播放队列内层导航、iPad 自适应与统一签名交付。
+
+## iOS 完整版 · 阶段 2 进度（2026-11-15）
+
+下载中心 + 持久历史（`native/ios/`）。安装身份、签名、数据目录不变
+（`com.alger.music.ios.minimal` / Team `MFMGY838LG` / `ContainerPaths`）。
+**未改动 Rust / macOS / Tauri**，因此无需跑 Cargo 测试。
+
+### 切片 A：下载历史与收听历史
+
+- 新增 `AlgerKit/HistoryModels.swift` + `HistoryStore.swift`：通用历史表
+  （JSON 持久化 + 保留策略 + 过期清理 + 清除水位），落
+  `Application Support/AlgerMusic/history/*.json`（App 内部数据，不进「文件」App）。
+- **下载历史与收听历史各自独立**：默认各 **7 天**，可选 7／30／90 天或永不
+  自动清除；各自有独立的策略、独立的清除按钮、独立的历史列表入口
+  （设置 → 历史与保留）。
+- **过期边界**：按 **记录时间** 判定，`now - recordedAt > 间隔` 才过期 ——
+  正好第 7 天的记录仍保留。启动、回前台、写入、调整策略四处都会清理。
+- **收听历史按「真实有效播放」计数**：判定在 **主线程**核对，必须同时满足
+  ① 当前播放项 **就是这一项**（身份一致，被替换的旧项不计）② 播放项
+  **就绪**（`readyToPlay`）③ 播放器 **正在播放**
+  （`timeControlStatus == .playing`）④ 本次播放 **未上报过**（一次性门控）。
+  单看 `readyToPlay` 不够 —— 曲目可能就绪后被暂停、或在真正出声前被替换。
+  历史侧 **不做** 按歌曲 id 的时间窗合并 —— 两个本机文件常同为 `id = 0`，
+  合并会把它们混成一条（中期验收已修正）。
+- 损坏的历史文件会 **备份** 后重建（不丢数据），界面能看到原因。
+
+### 清除水位 / 顺序回归（中期验收要求的修正）
+
+- **清除水位（持久）**：清除下载历史时把被清除的歌曲 id 记进文件里的
+  水位表；桥接再把这些旧终态报回来时 **不重新导入**（**重启后同样有效**）。
+  真正的新尝试会解除对应键的水位；带「清除之后」时间戳的新终态照常记录。
+- **时间戳未知的记录不反复赋予新时间**：桥接任务没有 `updatedAt` 时不再刷新
+  活动时间，记录照常按保留期过期。
+- **近期展示清除与历史清除分开**：两者互不牵连。
+- **尝试与桥接响应统一到一个职责点**（`DownloadStore.enqueue/retry`）：
+  桥接接受后 **先记一次尝试、再同步状态** —— 下载瞬间完成时终态不会被
+  后续的尝试重写成 `pending`，重复回调不重复计数，入队被拒（离线 / 已在
+  下载）不计假尝试；同首歌重试计为新的尝试。
+- 清除历史 **不删文件**：已下载的音频仍可读、可播（有回归覆盖）。
+
+### 切片 B：统一下载状态、角标与待联网任务
+
+- 新增 `AlgerKit/RecentDownloads.swift`（**短期列表**，独立存储）：
+  完成项 24 小时后过期，**失败项不按时间过期**（可反复重试，直到显式隐藏）。
+- 新增 `AlgerKit/DownloadCenter.swift`：统一「正在下载 / 等待联网 / 近期」
+  三块状态，角标、入口显隐、近期列表同源，不会出现角标有数字而列表为空。
+- **角标与入口只出现在媒体库**：页签图标在有任务或近期项时换成 **真实
+  下载箭头**（其余时间用普通图标），角标数字 = 进行中 + 待联网；媒体库
+  标题栏有下载图标 + 角标，点开即下载中心。媒体库列表里的 **静态「下载」
+  行已移除**；其他页签与标题 **无任何标记**。
+- **待联网任务**（`PendingDownloadStore`）：断网时点下载不会丢请求 —— 请求
+  存成本机待联网任务（**持久化 + 按歌曲 id 去重 + 沿用同一任务身份**），
+  恢复联网后自动开始，不重复下载、不产生副本。
+- **并发互斥**：前台恢复 / 重连 / 手动重试可能同时触发，先占位再调桥接，
+  同一个待联网任务只会被推进一次；失败 **保留任务**（可重试）并记下原因。
+- **取消的真语义**：桥接没有取消命令，所以「正在开始」的任务不可取消
+  （按钮禁用并说明）；此时那一首会照常下载，不做假取消。
+- **失败条目可重试**：队列里还有该任务 → 走桥接重试（沿用同一身份，不重下
+  已落盘文件）；队列里已经没有 → 按同一身份重新入队。
+- **已进 Rust 队列的下载，断网失败后仍需手动重试**（阶段 2 明确记录）：
+  桥接队列 **没有自动重试 / 断点续传**——下载中途断网会把任务落到
+  `failed` 并记下原因，`dl.retry` 才重新解析地址并重下（先尝试本地
+  intent 恢复，能恢复就不重下）。iOS 侧的「待联网任务」只覆盖 **还没进
+  队列** 的请求，**不覆盖**已经进队列后失败的任务。因此近期列表里的失败
+  条目 **不按时间过期**（一直留着，直到用户显式隐藏），保证随时能点重试。
+- **下载完成刷新本机曲库**：桥接出现新完成的任务即触发本机曲库重扫。
+
+### 检查
+
+- `sh scripts/test-ios-swift.sh`：**60 用例全部通过**（新增 HistoryStore 15 例、
+  DownloadStore 5 例、DownloadCenter 13 例、PlayerPlaybackStart 3 例；
+  既有 FFIClient / 登录 Cookie / LocalLibraryStore / NetworkMonitor 回归
+  未破坏）。夹具在 `.artifacts/phase2-*-tests/`。
+- `sh scripts/build-ios-app.sh sim`：iOS 模拟器 Debug 构建通过。
+- 未改 Rust：`crates/*` 与 `native/macos` 一行未动，无需跑 Cargo 测试。
+- 播放开始门控有 **真实音频** 回归：本机 WAV 真的出声 → 只上报一次；
+  暂停 / 恢复不重复计；加载失败、从未真正播放的项不计。
+
+### 留给真机 / 真实网络的验证（本机未覆盖）
+
+- 真机上的真实下载往返（`dl.enqueue` → 落盘 → `dl.list` 终态）尚未在设备
+  上跑过；本机只验证了 Swift 侧逻辑与假服务。
+- **断网 → 待联网 → 恢复联网** 的完整链路只在假服务下验证过；真机上
+  NWPathMonitor 的实际状态翻转、系统级断网期间的排队行为待验证。
+- 收听历史依赖真实播放状态（`readyToPlay` + `timeControlStatus == .playing`
+  + 播放项身份），真机实际出声与后台播放下的计数未验证（本机只验过
+  真实 WAV 文件）。
+- 角标数字、页签下载箭头、标题栏指示的**视觉呈现**只在模拟器构建层确认
+  （逻辑有回归），未做真机截图核对。
+- 24 小时窗口与失败项保留的**真实时间跨度**未跑满（边界用假时钟回归）。
+
+## iOS 完整版 · 阶段 3 进度（2026-11-16）
+
+- **发现与收藏**：首屏保留私人 FM、每日推荐及两条歌单雷达预览。匿名用户
+  可浏览公开歌单，登录后可打开个性推荐、网络歌单、关注艺人和收藏专辑。
+  歌单详情、艺人热门曲目、专辑曲目可播放，收藏按账号使旧请求失效。
+- **搜索与媒体库**：歌曲、专辑、艺人、歌单按类搜索，同屏本地在上、网络
+  在下。媒体库可从文件 App 导入音频并管理本地歌单；重名导入保留已有文件，
+  歌单和导入元信息采用媒体目录相对引用，容器路径变化后仍可解析。
+- **播放**：「正在播放」内可打开同步歌词和播放队列。离线可读同目录同名
+  `.lrc`，队列支持切曲、调整顺序、移除与清空，编辑期间保留有效的音源解析。
+- **桥接**：新增 `net.dailySongs`、`net.albumSublist` 和 `net.searchCatalog`，
+  原 `net.search` 单曲协议继续可用。接口参照上游的每日推荐、收藏专辑与搜索
+  模块。[每日推荐](https://github.com/neteasecloudmusicapienhanced/api-enhanced/blob/main/module/recommend_songs.js)
+  [收藏专辑](https://github.com/neteasecloudmusicapienhanced/api-enhanced/blob/main/module/album_sublist.js)
+  [搜索](https://github.com/neteasecloudmusicapienhanced/api-enhanced/blob/main/module/cloudsearch.js)
+
+验收：144 项 Swift 测试通过，包含换媒体根目录、导入元信息、歌词过期响应
+和队列编辑。Rust core、bridge、FFI 测试通过，匿名联网探测覆盖网络歌单、
+专辑和艺人搜索。iOS 模拟器构建通过。iPhone 模拟器独立容器启动后，在发现
+首屏显示两个推荐入口和两条真实雷达歌单。
+
+待验收：真实账号下的私人 FM、每日推荐和收藏。顺序/循环/随机播放模式留给后续工作。
+
+## iOS 完整版 · 阶段 4 进度（2026-11-16）
+
+- 同一应用 target 支持 iPhone 和 iPad，保留现有安装标识
+  `com.alger.music.ios.minimal` 和数据目录。iPad 四方向可用，未要求全屏。
+- iPad 宽横屏使用左侧栏与可停靠的右侧播放面板，竖屏播放面板覆盖中栏。
+  窄窗口切为底部四页签，播放器以原生 sheet 呈现。布局切换时保留选中入口、
+  内容导航栈和正在播放内页，侧栏与紧凑页签的下载角标均归属媒体库。
+- 158 项 Swift 测试通过，其中包含宽度、比例、迟滞和面板切换边界。
+  iPad 模拟器验证未登录播放本地文件、横转竖时保留设置页面与队列页；
+  iPhone 模拟器验证从原生页签播放本地文件及点横杆收起播放器。
+- 已导出 `AlgerMusic-5.2.0-2611160828.ipa`，验证 Apple Distribution 签名、
+  App Store 描述文件和 iPhone／iPad 设备族。上传 TestFlight、真机原位升级
+  与 iPad 系统分屏的实机验收仍待进行。
+
+2026-11-17 iPad 播放与浏览调整：宽窗内播放器停靠为独立右栏，打开后移除
+中栏迷你条及其底部占位。普通宽度保留侧栏，播放器改用系统弹层；更窄时
+保留底部页签。布局按窗口宽度切换并留有迟滞区间，不因键盘降低可用高度
+而切换。右栏和弹层使用相同的曲目、歌词、队列入口；播放控制始终可达。
+点同步歌词可定位，队列可手动调整待播曲目。本机曲库、专辑、艺人曲目和
+本地歌单从选中歌曲开始播放该列表。iPad 媒体库将下载及设置并列放在工具栏。
+设置中的 Theme 适用于 iPhone 与 iPad，默认跟随系统，也可固定为浅色或深色。
+235 项 Swift 测试通过。iPad 11 英寸模拟器验证了迷你条移除、歌词定位、
+队列重排和旋转时保留浏览位置；iPhone 模拟器验证了系统播放附件、搜索、
+设置入口、主题切换与重启后的保留。未做真机或 TestFlight 验收。
+
+## iOS 媒体库自动扫描与英文优先交接（2026-11-16）
+
+- 核对代码确认，Rust 下载、系统导入和媒体库索引使用同一个沙盒目录
+  `Documents/Downloads`。Files 的「我的 iPhone／iPad → Alger Music → Downloads」
+  指向它。设备或 iCloud 的普通 Downloads，以及沙盒根下另建的 Downloads，
+  都是独立位置。媒体库目前按支持的音频扩展名索引。
+- 当前启动、App 内导入、下载完成和下拉刷新触发扫描。回前台只清理历史并
+  推进下载，没有重扫。Files 拷贝音频后媒体库继续使用旧快照。
+- OC 扫描会话 `ses_e1e1dd166ffevP9Ubm74PjuXwr`。恢复后先落实回前台重扫，
+  再验收前台去抖监听，包含现有子目录外部写入与并发扫描。保持单一媒体根，
+  无需迁移文件。
+- OC 英文会话 `ses_e1e1dd166ffdnCiyXv6ujJ1mVt`。恢复后将 App 自有界面
+  改为默认英文。**设置与媒体库空态复用同一条面向用户的路径**：
+  `Files → On My iPhone / On My iPad → Alger Music → Downloads`，按设备显示。
+  两处均移除界面中的 `Documents/Downloads` 和沙盒路径说明，内部扫描路径保持。
+  系统文件选择器、网易云网页、曲目和用户数据沿用原语言。
+- 额度达到约 89% 时开始暂停两路，随后发现英文会话已留下部分界面改动。
+  保留工作树，恢复后核对两路改动，再做完整验收。验收用隔离 iPhone 模拟器：
+  先建立空媒体子目录，打开 Library
+  后从宿主放入 WAV，检查自动出现，并确认根外音频与 TXT 未入库。检查
+  Settings 和媒体库显示同一条 Files 路径，两处均无沙盒路径。检查英文入口，
+  跑 Swift 包测试与模拟器构建。签名包待修复验收后重建。
+
+## iOS 扫描与英文交接 · 接手收尾记录（2026-11-16）
+
+上段交接的两个余项（回前台重扫验收 + 英文优先口径对齐）本轮已全部关闭。
+多供应商分工：**MiniMax M3.1 Flash**（文案对齐实现）、**kimi-for-coding**
+（只读独立复核）、**GLM-5.3 协调者**（验收测试、打包、记录）。
+
+### 会话检视结论（接手时）
+
+- 扫描会话 `ses_e1e1dd166ffevP9Ubm74PjuXwr`（glm-5.3-flash，succeeded）：
+  MediaDirectoryWatcher（事件驱动零轮询、0.5s 去抖、挂起/恢复配对、≤128 目录
+  ≤4 深度有界）、回前台无条件重扫、后台挂起观察、并发扫描合并（旧结果不覆盖
+  新结果）、`LibraryAutoRefreshTests` 9 例；自报 167/167 + sim 构建通过。
+- 英文会话 `ses_e1e1dd166ffdnCiyXv6ujJ1mVt`（MiniMax，succeeded）：AppStrings
+  集中文案 + App 层 UI 全量英文化。**偏差**：Settings 新增了「App path =
+  Documents/Downloads」次行与容器路径 footer，与上段「两处移除」要求冲突；
+  `本地下载`/`本机`/`本机文件`/`本地文件` 兜底中文未处理。
+
+### 本轮修复（mm-f 会话 `ses_e1df8dc37ffefIkOICFz5JW606` + 协调者）
+
+- **路径口径对齐**：Settings 删除「App path」行，footer 只留受支持音频说明；
+  `AppStrings` 删 `downloadsRelativePath`/`downloadsPathNote`。设置页与媒体库
+  空态现在共用同一条 `Files → On My iPhone / On My iPad → Alger Music →
+  Downloads`，界面无 `Documents/Downloads` 与容器/沙盒字样（内部扫描路径不变）。
+- **兜底文案英文化**（已核实不落盘：收听历史只存 songID/name/artist/isLocal/
+  sourceLabel，歌单持久化路径引用）：`本地下载`→`Local Downloads`、
+  `unknownAlbumName 本机`→`Local Files`、`本机文件`/`本地文件`→`Local file`；
+  Kit 层另扫译 49 处展示文案（清单 `.artifacts/english-sweep/report.md`，
+  会被清理，结论以本段为准）。同步测试断言 5 处，未放宽强度。
+  **保留中文**（正确）：`未知方法`（匹配 Rust 桥接错误文案，lib.rs:1023）、
+  `全部`（网易 `cat` 协议参数）、`LibrarySection`/`CatalogKind` raw 值、
+  未被 App 引用的 `HistoryRetention.displayName`。
+- **注释漂移修正**（kimi 复核发现，协调者落实）：`LocalSearchCatalog` 中
+  「net.searchCatalog 未落地」的过时注释改为「旧 xcframework 构建不含该方法」。
+- **新增 XCUITest 验收目标**（扫描会话预留的「XCUITest 留给 Codex」项）：
+  `native/ios/UITests/AcceptanceUITests.swift` + project.yml 的 `AlgerUITests`
+  target 与 `AlgerAcceptance` scheme（显式 schemes 需一并补回 app scheme，
+  否则 TestFlight 归档找不到 scheme）。测试自寻被测应用容器（枚举同设备兄弟
+  容器 metadata），无需宿主传参。
+
+### 验证（真实退出码）
+
+| 检查 | 结果 |
+| --- | --- |
+| `sh scripts/test-ios-swift.sh`（组合态复跑） | **Executed 167 tests, 0 failures，exit 0** |
+| XCUITest（隔离 iPhone 18 Pro / iOS 27.0，已抹掉） | **3/3 通过，exit 0**：①四页签英文 + 空态仅 Files 路径、无 Documents/Downloads 与 container 字样 ②前台投放 `Inbox/周杰伦 - 晴天.mp3` 去抖自动出现；`readme.txt` 与媒体根外 `outside.mp3` 不入库；Settings 同路径、无 App path 行、footer 仅音频说明 ③回后台删除→回前台重扫消失；退出后投放→重启扫描出现 |
+| `sh scripts/build-ios-app.sh sim` | BUILD SUCCEEDED（mm-f 会话内） |
+| kimi-for-coding 独立复核 | **无 P0/P1**：Rust 错误匹配链、JSON 持久化键、协议值/raw 值、Tab 耦合、watcher 生命周期与并发合并、测试强度逐项确认 |
+| TestFlight .ipa 重建 | **exit 0 ×2**：首次构建号 2611161005 完成签名/描述文件核验后随收尾 clean.sh 清除；随后按上传需要重建并**留存** `.artifacts/ios-export/AlgerMusicMinimal.ipa`（构建号 **2611161007**，`iOS Team Store Provisioning Profile: com.alger.music.ios.minimal`，含 AlgerFFI.xcframework）；**未上传**（见剩余项），本轮 clean 后的残留待上传完成后的下一轮清理 |
+
+截图存证 `.artifacts/takeover-1116/shots/`（本模型不支持读图，留用户查验；
+以 XCUITest 断言为准）。既有的 4 处 Swift 6 actor 隔离警告
+（RecentDownloads `defaultCompletedWindow`）与 2 处未用变量警告为**存量**，
+非本轮引入，待后续语言模式升级前处理。
+
+### 剩余（需要用户配合或真机）
+
+- TestFlight 上传与真机原位升级（Transporter/altool 或提供 ASC API Key）。
+- 真实账号下私人 FM、每日推荐、收藏的端到端验收（阶段 3 起遗留）。
+- iPad 系统级分屏实机验收（阶段 4 遗留）。
+- 顺序/循环/随机播放模式（显式留给后续工作）。
+- `AlgerMusic-iOS-Implementation-Plan.md` 在仓库中已不存在（疑随 clean.sh
+  从 .artifacts 清除）；`native/ios/AGENTS.md` 仍引用它为唯一计划。阶段
+  进度以 DEV.md 为准，建议后续把计划正式入库或改引用。
+
+## iOS 完整版 · 迷你播放条原生样式与单栏收纳 + 存量清理（2026-11-16 第二轮）
+
+### 迷你播放条（参考原生 Music / 播客的样式与事件）
+
+- **样式重构**（`MiniPlayerBar`）：常驻页签栏上方的**悬浮胶囊**
+  （`.regularMaterial` + 连续圆角 22 + 投影），进度线收进胶囊顶缘
+  （clipShape 裁剪）；曲目区/播放暂停为独立按钮不变，新增「下一首」
+  （队列无下一首时禁用置灰；`PlayerController.playNext`）。
+- **单栏收纳**（`AppModel.isMiniPlayerCompacted` + 新组件
+  `MiniPlayerScrollWatcher`）：滑动列表内容 → 收成单行小胶囊
+  （图标 + 曲名 + 播放控制，无进度线）；滚回顶部 → 恢复。事件语义：
+  - 收纳条件 = 竖向偏移超阈值（36pt）**且**用户手势在滚动
+    （tracking/dragging/decelerating）；只看 `contentOffset.y`，
+    横滑轮播不误触；
+  - 恢复条件 = 偏移回到阈值内——用户拖回顶部与**再点当前页签触发的
+    系统 scroll-to-top** 是同一条路径，无需劫持 UITabBar 事件；
+  - 程序性位移（切页签恢复位置等布局调整）不动现状；**切页签**本身
+    复位为完整态（`AppModel.selectedTab` didSet）；
+  - 实现：哨兵 UIView 向上取窗口内容根（sheet 呈现在兄弟容器，天然
+    排除「正在播放」内滚动），深度优先收集全部 `UIScrollView` KVO
+    `contentOffset`；0.5s 定时重扫让推入/弹出页的新滚动面自动纳入
+    （退后台停表，后台音频不做无谓扫描）；
+  - 已知边缘：iPad 宽窗右侧检查面板与内容同根，面板内滚动也驱动收纳
+    （滚回顶部即恢复），可接受。
+- 两个壳（iPhone `phoneMain` / iPad `AdaptiveIPadShell`）各自挂同一
+  watcher，共用同一份收纳状态；「正在播放」展开时的等高占位行为不变。
+
+### 存量清理
+
+- **4 处 Swift 6 actor 隔离警告清零**（`RecentDownloads.defaultCompletedWindow`）：
+  常量加 `nonisolated`——不加的话 init 默认参数表达式（非隔离上下文）
+  引用 MainActor 隔离静态属性即告警，语言模式升 6 后变错误。
+- **2 处 lint 警告清零**（同轮顺手）：`DiscoverView` 雷达 case 的
+  `where` 作用域歧义（拆成 `.loaded` / `.loading where …` 两个显式
+  case 共用 `radarPreviewRows`，匹配语义逐一等价）；`AppModel.signOut`
+  的 `try?` 未用结果（显式 `_ =`，fire-and-forget 语义不变）。
+- **`native/ios/AGENTS.md` 失效引用统一清理**：原
+  `AlgerMusic-iOS-Implementation-Plan.md` 只存在于 `.artifacts/`（不入库）
+  且已丢失——改引用为「本文件 + DEV.md 进度章节为计划载体」，不再引用
+  也不再重建该文件；签名 Team 两处旧值 `9SVGN86A32` 更正为
+  `MFMGY838LG`（与 project.yml / 已知坑一致；build-ios-app.sh 头注释
+  同步）；「目录（现状）」按实际文件重写（AlgerKit 28 个 / AlgerApp 22 个
+  按功能域分组，修正 `PendingDownloads` → `PendingDownloadStore`
+  （在 `DownloadCenter.swift` 内），补 UITests）。已核对：`net.*` /
+  `dl.*` 方法名、`HistoryTable`、`albumCatalogSongs`、
+  `native/macos`、frozen Tauri 管线、归档产物路径、xcframework 不入库
+  等引用均与仓库现状一致。
+- **顺序/循环/随机播放模式**按用户要求列为 `native/ios/AGENTS.md`
+  「显式后续项」（当前 `PlayerController` 仅队列内顺序推进，这是唯一缺口）。
+
+### 验证（真实退出码）
+
+| 检查 | 结果 |
+| --- | --- |
+| `sh scripts/test-ios-swift.sh` | **Executed 167 tests, 0 failures，exit 0** |
+| `sh scripts/build-ios-app.sh sim` | **BUILD SUCCEEDED，exit 0** |
+| Swift 警告（包构建 + App 构建） | **0 处**（4 处 actor 隔离 + 2 处 lint 均清零；剩余仅 ring 对象「built for newer iOS-simulator version」链接提示与 AppIntents 元数据噪音，非 Swift 代码告警） |
+
+### 剩余（更新自上一轮清单）
+
+- TestFlight 上传与真机原位升级（Transporter/altool 或提供 ASC API Key）。
+- 真实账号下私人 FM、每日推荐、收藏的端到端验收（阶段 3 起遗留）。
+- iPad 系统级分屏实机验收（阶段 4 遗留）；宽窗检查面板滚动驱动收纳的
+  边缘体验待实机确认。
+- 顺序/循环/随机播放模式（已立项为 `native/ios/AGENTS.md` 显式后续项）。
+- ~~计划文件引用~~ 已解决（改引用）；~~6 处存量 Swift 警告~~ 已清零。
+- 迷你条收纳只做了模拟器构建验证，未跑 XCUITest——现有 3 条验收不受
+  影响（不依赖迷你条形态）；如需收纳/恢复的 UI 断言，下一轮补。
+
+## iOS 完整版 · 原生底栏、逐首下载与动态音源（2026-11-16）
+
+在现有 `ios/minimal` 工作树交付源码，保留既有未提交改动。OpenCode 交互会话均已退出。
+
+| 执行会话 | 实现与自检 |
+| --- | --- |
+| GLM-F `ses_e1d51b69fffeCYVsTbDQ3fq1DJ` | iOS 26+ 系统播放器附件与滚动收合；Search role 接一个搜索框，本地／在线两组及分类型结果。iOS 27.2 iPhone 模拟器的 `AccessorySearchUITests` 通过（29.98 秒），覆盖四页签、本机播放、迷你条与页签互可达、打开和收起正在播放、搜索框与两组结果。 |
+| MM-F `ses_e1d51b650ffeBd7wXTulpYNdyF` | 探索、搜索、收藏详情与正在播放的逐首下载和本地歌单操作、下载中心入口、阶段 toast。复用同一录音的本地文件，持久化入单目标并在文件可用时对账。播放启动前坏源回退。最终 Swift 包 190 项通过。 |
+| K4C `ses_e1d51b7aaffeiToRh0mejj2PyI` | iOS 播放、下载和重试走 `bestAvailable`，候选并行探测、按可核验音质排序。设置可添加 Meting 或自定义 JSON 音源、导入 HTTPS manifest、刷新、测试、启停与回退。供应商五小时额度在实现及构建通过后返回 429，未购买额外用量。 |
+
+协调验收补齐了桥接的动态音源下载准入。新来源默认只参与播放，显式声明可下载才参与下载。10 项 Rust 桥接夹具、`git diff --check` 和重建 FFI 后的 iOS 模拟器 Debug 构建通过。完整桥接套件的早期一次尝试曾遇重试夹具失败，修正夹具后复跑了相关用例及整组最佳音源夹具。
+
+隔离匿名会话实测赵雷《彩虹下面》（单曲版 `1295824647`）。首次播放取链遇到上游 503 和候选不可用，下载成功入队但首次限时内没完成。新版 `dl.retry` 经 `pyncmd` 下载完成，得到 282.88 秒、320 kbps、48 kHz 的 MP3，完整解码通过。接续用真实 iPhone 验证从探索逐首下载、加入本地歌单、离线播放及在线播放的真实设备反馈。
+
+仍待验证实际滚动触发底栏三段并排和恢复、跨页签附件持续显示、键盘下的触控、iOS 16–25 兼容布局、iOS 26.0 无播放时的空附件，以及第三方在线目录搜索聚合。动态音源端点由设置录入，新增外部服务未预置地址。当前通过的 iPhone 测试运行在 iOS 27.2。未签名、安装真机或上传 TestFlight。
+
+Codex 五小时窗口起始已用 8%，14:12 复查已用 55%，本地时间 17:35:55 重置。用户已取消关机。
+
+## iOS 封面、Spotify 导入与页面布局（2026-11-16）
+
+- 封面会话 MM-F `ses_e1ce3919fffe7nEYhD934PKyIA`。在线封面与本地内嵌封面共用 UI 和缓存。iOS 下载在暂存阶段补写缺失封面并重算最终摘要，任务保留重试所需的封面地址。现有音频有封面时保留，封面失败仍保存音频。无封面地址的专辑、真实 CDN 及重试的真机端到端验收留待续做。
+- Spotify 会话 GLM-F `ses_e1ce39163ffeIKB4akWRQVcUs4`。设置导入账号数据 JSON，歌单按原顺序展示，关注艺人与歌单本地持久化。匹配后可进入现有播放、下载和本地入单。39 项 Spotify 用例通过，真实账号导出文件和真机导入待验收。
+- 布局会话 MM-F `ses_e1ce39171ffe5rrr5YUN29FZlf`。媒体库右上角齿轮进入设置，音频与 Spotify 导入移入设置，移除只读 Location。各自的历史列表可调保留期和清理。首页 FM 左对齐，保留点击获取新批次的语义。
+- 最小验收：集成 iOS 模拟器构建通过，Swift 共 244 项通过，Rust core 194 项通过。设置导航用例 3 项通过（布局单独验收时使用临时依赖桩，已清除）。末次读取 Codex 五小时窗口 96%，停止追加验收。本轮无真机包或 TestFlight 上传。

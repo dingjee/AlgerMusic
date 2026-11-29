@@ -7,7 +7,8 @@
 #   sh scripts/build-ios-testflight.sh --no-sign    # 只 archive 且 **不签名**（本地验证用，不可上传）
 #   BUILD_NUMBER=42 sh scripts/build-ios-testflight.sh --upload   # 指定构建号
 #
-# 上传需要 App Store Connect API Key（环境变量）：
+# --upload 从 ~/.config/alger-music/asc/config.plist 读取 KeyID、IssuerID、KeyPath。
+# ALGER_ASC_CONFIG 可指定另一份 plist；以下环境变量可覆盖本机配置：
 #   ASC_KEY_ID      密钥 ID（10 位）
 #   ASC_ISSUER_ID   Issuer ID（UUID）
 #   ASC_KEY_PATH    .p8 文件路径
@@ -29,6 +30,23 @@ for arg in "$@"; do
   [ "$arg" = "--upload" ] && UPLOAD=1
   [ "$arg" = "--no-sign" ] && NO_SIGN=1
 done
+
+if [ "$UPLOAD" -eq 1 ]; then
+  if [ "$NO_SIGN" -eq 1 ]; then
+    echo "错误：--upload 和 --no-sign 不能同时使用。" >&2
+    exit 2
+  fi
+  ASC_CONFIG="${ALGER_ASC_CONFIG:-$HOME/.config/alger-music/asc/config.plist}"
+  if [ -r "$ASC_CONFIG" ]; then
+    ASC_KEY_ID="${ASC_KEY_ID:-$(plutil -extract KeyID raw -o - "$ASC_CONFIG" 2>/dev/null || true)}"
+    ASC_ISSUER_ID="${ASC_ISSUER_ID:-$(plutil -extract IssuerID raw -o - "$ASC_CONFIG" 2>/dev/null || true)}"
+    ASC_KEY_PATH="${ASC_KEY_PATH:-$(plutil -extract KeyPath raw -o - "$ASC_CONFIG" 2>/dev/null || true)}"
+  fi
+  if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ ! -r "${ASC_KEY_PATH:-}" ]; then
+    echo "错误：--upload 需要本机 ASC 配置（${ASC_CONFIG}），或 ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_PATH 环境变量。" >&2
+    exit 2
+  fi
+fi
 
 FULL_XCODE="/Applications/Xcode.app/Contents/Developer"
 [ -x "$FULL_XCODE/usr/bin/xcodebuild" ] || {
@@ -158,10 +176,6 @@ IPA="$EXPORT_DIR/AlgerMusicFull.ipa"
 echo ">> .ipa 就绪：${IPA}（构建号 ${BUILD_NUMBER}）"
 
 if [ "$UPLOAD" -eq 1 ]; then
-  [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ] && [ -n "${ASC_KEY_PATH:-}" ] || {
-    echo "错误：--upload 需要 ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_PATH 三个环境变量" >&2
-    exit 2
-  }
   echo ">> 上传到 App Store Connect…"
   set +e
   xcrun altool --upload-app \

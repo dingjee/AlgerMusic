@@ -1269,6 +1269,10 @@ scripts/build-ios.sh --install  # 构建 + 安装到已连接的真机（devicec
 先在 App Store Connect 创建对应的新应用记录。两款能装在同一部设备上，
 各自持有设置、登录状态和下载目录。旧版容器数据不会自动迁往完整版。
 
+可加 `--upload` 通过 Apple API 上传当前分支的构建。脚本读取本机
+`~/.config/alger-music/asc/config.plist` 中的 `KeyID`、`IssuerID` 和 `KeyPath`。
+CI 可以使用 `ASC_KEY_ID`、`ASC_ISSUER_ID` 和 `ASC_KEY_PATH` 环境变量。
+
 完整版通过「Settings → Music Folders」，Mini 通过「已下载 → 音乐文件夹」
 关联系统「文件」中的目录。曲目直接从目录播放，移动限定在该授权文件夹内。
 删除原文件前需要确认。取消关联只移除应用的目录记录，保留原文件。

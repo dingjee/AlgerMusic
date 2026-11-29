@@ -1183,9 +1183,9 @@ macOS 试用版签名与新图标校验通过。通过系统辅助功能实测�
 cargo run --manifest-path src-tauri/Cargo.toml --example live_probe -- "周杰伦 晴天"
 ```
 
-## iOS 构建与安装
+## iOS Tauri 构建与安装（历史）
 
-`scripts/build-ios.sh` 是 iOS 真机构建的唯一入口（**不改全局 `xcode-select`**）：
+`scripts/build-ios.sh` 是旧 Tauri 版的真机构建入口（**不改全局 `xcode-select`**）：
 
 ```bash
 scripts/build-ios.sh            # 构建
@@ -1232,7 +1232,7 @@ scripts/build-ios.sh --install  # 构建 + 安装到已连接的真机（devicec
 - macOS 桌面版（Apple Silicon 与 Intel）：已完成，真实账号登录与播放由用户实测通过；
   产物为个人自用的 **ad-hoc 签名、未公证**（首次打开可能需在
   「系统设置 → 隐私与安全性」中放行）。
-- iOS：**已能真实构建、自动签名并安装到真机，主要流程已由用户真机验证**——
+- iOS Tauri（历史）：**已能真实构建、自动签名并安装到真机，主要流程已由用户真机验证**——
   登录（不再闪退）、重开保持登录、歌单读取与播放、下载文件与「文件」App 可见、
   新建歌单表单（名称 + 描述）的打开与取消；
   **仍未单独确认**：锁屏续播；**未执行**：真实账号的歌单创建 / 改名 / 增删。
@@ -1261,21 +1261,23 @@ scripts/build-ios.sh --install  # 构建 + 安装到已连接的真机（devicec
 
 | 分支 | 桌面显示名 | Bundle ID | App Store Connect |
 |---|---|---|---|
-| `ios/full` | Alger Music | `com.alger.music.ios.full` | 独立应用记录，建议 SKU `alger-music-ios-full` |
-| `ios/mini` | Alger Music Mini | `com.alger.music.ios.minimal` | 沿用 Mini 的应用记录及测试组 |
+| `ios/full` | Alger Music | `com.alger.music.ios.full` | [Alger Music Full](https://appstoreconnect.apple.com/apps/6840482645/distribution)，SKU `alger-music-ios-full` |
+| `ios/mini` | Alger Music Mini | `com.alger.music.ios.minimal` | [Alger Music mini](https://appstoreconnect.apple.com/apps/6832878196/distribution)，沿用原测试组 |
 
 两款使用同一签名团队 `MFMGY838LG`。从各自分支运行 `sh scripts/build-ios-testflight.sh`，
-归档和导出产物分别叫 `AlgerMusicFull` 和 `AlgerMusicMinimal`。首次上传完整版前，
-先在 App Store Connect 创建对应的新应用记录。两款能装在同一部设备上，
-各自持有设置、登录状态和下载目录。旧版容器数据不会自动迁往完整版。
+归档和导出产物分别叫 `AlgerMusicFull` 和 `AlgerMusicMinimal`。两款可并存，
+各自使用独立容器。旧数据不自动迁移。
 
 可加 `--upload` 通过 Apple API 上传当前分支的构建。脚本读取本机
 `~/.config/alger-music/asc/config.plist` 中的 `KeyID`、`IssuerID` 和 `KeyPath`。
 CI 可以使用 `ASC_KEY_ID`、`ASC_ISSUER_ID` 和 `ASC_KEY_PATH` 环境变量。
+已用只读请求验证两个应用记录，尚未通过此接入上传构建。
+模拟器构建使用 `sh scripts/build-ios-app.sh sim`，Xcode 27 使用 Device Hub 显示模拟器。
 
 完整版通过「Settings → Music Folders」，Mini 通过「已下载 → 音乐文件夹」
 关联系统「文件」中的目录。曲目直接从目录播放，移动限定在该授权文件夹内。
 删除原文件前需要确认。取消关联只移除应用的目录记录，保留原文件。
+跨 App 音乐目录的原地播放和管理仍待 VLC 真机验收。
 
 ## iOS 完整版 · 阶段 1 进度（2026-11-15）
 

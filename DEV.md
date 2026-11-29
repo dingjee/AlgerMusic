@@ -1190,6 +1190,10 @@ cargo run --manifest-path src-tauri/Cargo.toml --example live_probe -- "周杰�
 `sh scripts/build-ios-testflight.sh` 生成 `AlgerMusicMinimal.ipa`。
 完整版在 `ios/full`，使用独立的 `com.alger.music.ios.full` 和应用记录。
 
+可加 `--upload` 通过 Apple API 上传当前分支的构建。脚本读取本机
+`~/.config/alger-music/asc/config.plist` 中的 `KeyID`、`IssuerID` 和 `KeyPath`。
+CI 可以使用 `ASC_KEY_ID`、`ASC_ISSUER_ID` 和 `ASC_KEY_PATH` 环境变量。
+
 「已下载 → 音乐文件夹」可以关联 iOS「文件」中的 VLC 等目录，原地播放、改名、
 移动和删除音频。移动限定在已授权目录内，删除原文件前需要确认。
 取消关联只移除应用的目录记录，保留原文件。曲库入口可离线使用。

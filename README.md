@@ -1,12 +1,12 @@
 # Alger Music
 
 一款网易云音乐第三方客户端。macOS 原生试用版使用 **SwiftUI / AppKit + Rust**；
-iOS 与保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
+iOS 使用 **SwiftUI + Rust**，保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
 
 > 本仓库自 5.2.0 起由 Electron/Vue 版本迁移而来。开发、构建与维护说明见 [`DEV.md`](./DEV.md)。
 > 旧版本保留在 Git 标签 `archive/electron-vue-v5.1.0`（提交 `a6f50e9`）。
 
-## 功能
+## macOS 和 Web 功能
 
 - **登录**
   - 内置网易云网页登录窗口：登录成功后自动保存登录状态并校验账号；
@@ -22,7 +22,7 @@ iOS 与保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
 - **元信息（macOS）**：下载后自动补充空白标签；编辑器使用同一匹配规则，先预览再保存，歧义候选不自动采用。
 - **第三方音源**：当官方地址不可用（VIP / 无版权 / 网络受限）时，按用户设置的顺序回退到
   酷狗 / 酷我 / 咪咕 / GD 音乐台等公开音源，全部为本地实现；某个音源不可用时会给出具体原因并继续尝试下一个。
-- **界面**：macOS 原生界面使用系统符号和材质；Web / iOS 使用 [lucide](https://lucide.dev) 图标（内联 SVG，图标本身对读屏软件隐藏，
+- **界面**：macOS 原生界面使用系统符号和材质；Web 使用 [lucide](https://lucide.dev) 图标（内联 SVG，图标本身对读屏软件隐藏，
   可访问名称由按钮的 `aria-label` 提供）；浅色 / 深色跟随系统设置，强调色跟随系统的「强调色」偏好，
   运行中修改系统外观或强调色会实时生效。
 
@@ -34,10 +34,16 @@ macOS 关闭主窗口（红色关闭按钮或 `⌘W`）会隐藏窗口，应用�
 macOS / iOS 使用地标双音符图标。macOS 首页采用统一方形封面和播放按钮；
 本地优先、离线资料库、M3U8 与维护说明见 [`DEV.md`](./DEV.md)。
 
-1. 启动应用，macOS 点击左下角账号打开登录与设置；Web / iOS 选择「登录」。
+1. 启动应用，macOS 点击左下角账号打开登录与设置；Web 选择「登录」。
 2. 点击「打开网易云网页登录」，在弹出的窗口中完成登录，登录成功后会自动关闭窗口。
    - 若网页登录不可用，可在浏览器登录网易云音乐后复制整站 Cookie 粘贴到「手动粘贴 Cookie」输入框。
 3. 登录后即可在左侧看到自己的歌单，点击歌单查看完整歌曲列表。
+
+### iOS
+
+- `ios/full` 为完整版，包含发现、媒体库、收藏和搜索。
+- `ios/mini` 为长辈版，包含找歌、播放和已下载。在线找歌需要登录，系统音乐文件夹可离线使用。
+- 两版均可通过系统「文件」关联音乐目录并原地播放。构建、签名与分发见 [DEV.md](./DEV.md)。
 
 ### 关于第三方音源
 
@@ -49,11 +55,10 @@ macOS / iOS 使用地标双音符图标。macOS 首页采用统一方形封面�
 ### 数据存放
 
 - 登录信息（Cookie）只保存在本机：`~/Library/Application Support/AlgerMusicPlayer/session.json`
-  （长期试用版为 `AlgerMusicPlayer.trial/session.json`；文件权限 `0600`），不会上传、不会写入日志。iOS 版为 App 沙盒内的同相对路径
-  （`Library/Application Support/AlgerMusicPlayer/session.json`），不出现在「文件」App 中。
+  （长期试用版为 `AlgerMusicPlayer.trial/session.json`；文件权限 `0600`），不会上传、不会写入日志。iOS 版在各自的 App 沙盒中使用
+  `Library/Application Support/AlgerMusic/session.json`，不出现在「文件」App 中。
 - 下载目录默认为 `~/Music/AlgerMusic`，可在「设置」中更改。
-  iOS 版固定为 App 沙盒 `Documents/AlgerMusic`，不可更改；该目录对用户可见，
-  可在系统「文件」App → 我的 iPhone → Alger Music → AlgerMusic 中查看、就近打开下载的文件。
+  iOS 下载保存于各自的 `Documents/Downloads`，可在「文件」→「我的 iPhone」→ 对应 App →「Downloads」查看。
 
 ## 开发
 

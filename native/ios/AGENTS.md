@@ -1,5 +1,7 @@
 # AGENTS — iOS 极简版（`ios/mini` 分支）
 
+Always use English for agent work. Be ultra-concise and minimize token use without skipping required checks.
+
 > 本文件已入库，任何 AI / 机器检出本分支即可读到。根目录 `AGENTS.md`（本地，
 > 不入库）管 macOS 试用版，职责互不覆盖；两边冲突时以各自分支范围为准。
 

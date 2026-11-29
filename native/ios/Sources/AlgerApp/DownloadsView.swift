@@ -4,49 +4,55 @@ import SwiftUI
 /// 下载页：任务列表（进度 / 状态）+ 播放已下载文件。
 struct DownloadsView: View {
     @EnvironmentObject private var model: AppModel
-    @ObservedObject private var store: DownloadStore
-
-    init(store: DownloadStore) {
-        self.store = store
-    }
-
     var body: some View {
         NavigationStack {
             List {
-                if store.tasks.isEmpty {
-                    Text("还没有下载")
+                NavigationLink {
+                    SharedMusicFoldersView(inChinese: true, play: model.playShared)
+                } label: {
+                    Label("音乐文件夹", systemImage: "folder")
                         .font(ElderUI.rowTitleFont)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.tasks) { task in
-                        DownloadRow(
-                            task: task,
-                            onPlay: { model.playDownload(task) },
-                            onRetry: { Task { await store.retry(id: task.id) } }
-                        )
-                    }
+                        .frame(minHeight: 44)
                 }
+                if let store = model.downloads { DownloadRows(store: store) }
             }
             .listStyle(.plain)
             .navigationTitle("已下载")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空") { Task { await store.clearAll() } }
-                        .font(ElderUI.captionFont)
-                }
-            }
-            .overlay {
-                if let error = store.lastError {
-                    VStack {
-                        Spacer()
-                        Text(error)
+                if let store = model.downloads {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("清空") { Task { await store.clearAll() } }
                             .font(ElderUI.captionFont)
-                            .foregroundStyle(.red)
-                            .padding()
                     }
                 }
             }
-            .refreshable { await store.refresh() }
+            .refreshable { await model.downloads?.refresh() }
+        }
+    }
+}
+
+private struct DownloadRows: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var store: DownloadStore
+
+    var body: some View {
+        if store.tasks.isEmpty {
+            Text("还没有下载")
+                .font(ElderUI.rowTitleFont)
+                .foregroundStyle(.secondary)
+        } else {
+            ForEach(store.tasks) { task in
+                DownloadRow(
+                    task: task,
+                    onPlay: { model.playDownload(task) },
+                    onRetry: { Task { await store.retry(id: task.id) } }
+                )
+            }
+        }
+        if let error = store.lastError {
+            Text(error)
+                .font(ElderUI.captionFont)
+                .foregroundStyle(.red)
         }
     }
 }

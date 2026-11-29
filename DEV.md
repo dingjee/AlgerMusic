@@ -1183,6 +1183,17 @@ macOS 试用版签名与新图标校验通过。通过系统辅助功能实测�
 cargo run --manifest-path src-tauri/Cargo.toml --example live_probe -- "周杰伦 晴天"
 ```
 
+## iOS Mini TestFlight
+
+`ios/mini` 从原极简版延续，桌面显示名 `Alger Music Mini`，使用现有
+`com.alger.music.ios.minimal`、签名团队 `MFMGY838LG` 和原 TestFlight 测试组。
+`sh scripts/build-ios-testflight.sh` 生成 `AlgerMusicMinimal.ipa`。
+完整版在 `ios/full`，使用独立的 `com.alger.music.ios.full` 和应用记录。
+
+「已下载 → 音乐文件夹」可以关联 iOS「文件」中的 VLC 等目录，原地播放、改名、
+移动和删除音频。移动限定在已授权目录内，删除原文件前需要确认。
+取消关联只移除应用的目录记录，保留原文件。曲库入口可离线使用。
+
 ## iOS 构建与安装
 
 `scripts/build-ios.sh` 是 iOS 真机构建的唯一入口（**不改全局 `xcode-select`**）：

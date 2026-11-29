@@ -9,32 +9,30 @@ struct AlgerIOSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let error = model.fatalError, model.service == nil {
-                    StartupFailureView(message: error)
-                } else if model.session?.loggedIn == true {
-                    mainTabs
-                } else {
-                    loginGate
-                }
-            }
-            .environmentObject(model)
-            .task { await model.bootstrap() }
+            mainTabs
+                .environmentObject(model)
+                .task { await model.bootstrap() }
         }
     }
 
     private var mainTabs: some View {
         TabView {
-            SearchView()
-                .tabItem { Label("找歌", systemImage: "magnifyingglass") }
+            Group {
+                if let error = model.fatalError, model.service == nil {
+                    StartupFailureView(message: error)
+                } else if model.session?.loggedIn == true {
+                    SearchView()
+                } else {
+                    loginGate
+                }
+            }
+            .tabItem { Label("找歌", systemImage: "magnifyingglass") }
 
             PlayerView(player: model.player)
                 .tabItem { Label("播放", systemImage: "play.circle") }
 
-            if let downloads = model.downloads {
-                DownloadsView(store: downloads)
-                    .tabItem { Label("已下载", systemImage: "arrow.down.circle") }
-            }
+            DownloadsView()
+                .tabItem { Label("已下载", systemImage: "arrow.down.circle") }
         }
     }
 
@@ -44,7 +42,7 @@ struct AlgerIOSApp: App {
             Image(systemName: "music.note")
                 .font(.system(size: 72))
                 .foregroundStyle(Color.accentColor)
-            Text("网易音乐")
+            Text("Alger Music Mini")
                 .font(.system(size: 34, weight: .bold))
             Text("登录后就能找歌、听歌和下载")
                 .font(.system(size: 19))

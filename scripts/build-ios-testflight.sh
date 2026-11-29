@@ -50,6 +50,7 @@ APP_DIR="$ROOT/native/ios/App"
 PROJECT="$APP_DIR/AlgerMusicMinimal.xcodeproj"
 ARCHIVE_DIR="$ROOT/.artifacts/ios-archive"
 EXPORT_DIR="$ROOT/.artifacts/ios-export"
+DERIVED_DIR="$ROOT/.artifacts/ios-testflight-derived"
 LOG="$ROOT/.artifacts/ios-testflight.log"
 mkdir -p "$ARCHIVE_DIR" "$EXPORT_DIR"
 
@@ -70,7 +71,9 @@ if [ "$NO_SIGN" -eq 1 ]; then
     -configuration Release \
     -destination 'generic/platform=iOS' \
     -archivePath "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive" \
+    -derivedDataPath "$DERIVED_DIR" \
     CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+    DEVELOPMENT_TEAM="$TEAM_ID" \
     CODE_SIGNING_ALLOWED=NO \
     > "$LOG" 2>&1
   code=$?
@@ -92,8 +95,10 @@ xcodebuild archive \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -archivePath "$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive" \
+  -derivedDataPath "$DERIVED_DIR" \
   -allowProvisioningUpdates \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
   > "$LOG" 2>&1
 code=$?
 set -e
@@ -102,6 +107,13 @@ if [ "$code" -ne 0 ]; then
   grep -E "error:|Provisioning|Signing|requires a development team|No profiles" "$LOG" | sort -u | head -12 >&2
   echo "完整日志：${LOG}" >&2
   exit "$code"
+fi
+
+APP_PLIST="$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive/Products/Applications/AlgerMusicMinimal.app/Info.plist"
+ARCHIVED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PLIST")"
+if [ "$ARCHIVED_BUNDLE_ID" != "com.alger.music.ios.minimal" ]; then
+  echo "错误：归档 Bundle ID 为 ${ARCHIVED_BUNDLE_ID}，拒绝导出或上传。" >&2
+  exit 1
 fi
 
 echo ">> 4/4 导出 .ipa（app-store-connect）"
@@ -157,6 +169,7 @@ if [ "$UPLOAD" -eq 1 ]; then
     -t ios \
     --apiKey "$ASC_KEY_ID" \
     --apiIssuer "$ASC_ISSUER_ID" \
+    --p8-file-path "$ASC_KEY_PATH" \
     > "$LOG.upload" 2>&1
   code=$?
   set -e
@@ -165,7 +178,7 @@ if [ "$UPLOAD" -eq 1 ]; then
     tail -n 20 "$LOG.upload" >&2
     exit "$code"
   fi
-  echo ">> 上传成功（到 App Store Connect → TestFlight → 内部测试构建）"
+  echo ">> 上传成功（到对应的 App Store Connect 应用 → TestFlight 查看）"
 else
   echo ">> 未上传：用 Transporter.app 打开 ${IPA}，或加 --upload 并提供 ASC API Key"
 fi

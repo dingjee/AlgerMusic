@@ -20,6 +20,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var downloads: DownloadStore?
 
     private var downloadsDirectory: URL?
+    private var playbackRequest = UUID()
 
     /// 启动：建桥接 → 写设置 → 读会话 → 订阅下载事件。
     func bootstrap() async {
@@ -84,16 +85,25 @@ final class AppModel: ObservableObject {
     /// 解析音源并播放（搜索结果点击）。
     func play(song: RemoteSong) async {
         guard let service else { return }
+        let request = UUID()
+        playbackRequest = request
         do {
             let audio = try await service.resolve(song: song)
+            guard playbackRequest == request else { return }
             guard let url = URL(string: audio.url) else {
                 player.reportError("音源地址无效")
                 return
             }
             player.playResolved(url: url, song: song, sourceLabel: audio.sourceLabel)
         } catch {
+            guard playbackRequest == request else { return }
             player.reportError(DownloadStore.describe(error))
         }
+    }
+
+    func playShared(_ files: [SharedMusicFile], _ index: Int) {
+        playbackRequest = UUID()
+        player.playShared(files: files, startAt: index)
     }
 
     /// 下载一首歌。
@@ -105,6 +115,7 @@ final class AppModel: ObservableObject {
     /// 播放已下载文件。
     func playDownload(_ task: DownloadTask) {
         guard let downloads, let url = downloads.localURL(for: task) else { return }
+        playbackRequest = UUID()
         let song = RemoteSong(
             id: task.id,
             name: task.name,

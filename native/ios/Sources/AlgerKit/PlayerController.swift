@@ -24,18 +24,19 @@ public final class PlayerController: ObservableObject {
     public enum QueueItem: Equatable {
         case remote(RemoteSong)
         case local(RemoteSong, url: URL)
+        case shared(RemoteSong, file: SharedMusicFile)
 
         public var title: String {
             switch self {
             case .remote(let song): return song.name
-            case .local(let song, _): return song.name
+            case .local(let song, _), .shared(let song, _): return song.name
             }
         }
 
         public var artist: String {
             switch self {
             case .remote(let song): return song.artistText
-            case .local(let song, _): return song.artistText
+            case .local(let song, _), .shared(let song, _): return song.artistText
             }
         }
     }
@@ -48,6 +49,7 @@ public final class PlayerController: ObservableObject {
     @Published public private(set) var duration: Double = 0
 
     private let player = AVPlayer()
+    private var sharedMusicAccess: SharedMusicAccess?
     private var timeObserver: Any?
     /// 播放失败原因（如音源不可用）。
     @Published public private(set) var lastError: String?
@@ -99,6 +101,20 @@ public final class PlayerController: ObservableObject {
         play(items: [.local(song, url: url)], startAt: 0)
     }
 
+    public func playShared(files: [SharedMusicFile], startAt index: Int) {
+        let items: [QueueItem] = files.map { file in
+            let song = RemoteSong(
+                id: 0,
+                name: file.title,
+                artists: [],
+                album: RemoteAlbum(id: 0, name: file.folder.name, picUrl: ""),
+                durationMs: 0
+            )
+            return .shared(song, file: file)
+        }
+        play(items: items, startAt: index)
+    }
+
     public func playNext() {
         guard let index = currentIndex else { return }
         if index + 1 < queue.count {
@@ -129,6 +145,7 @@ public final class PlayerController: ObservableObject {
     public func stop() {
         player.pause()
         player.replaceCurrentItem(with: nil)
+        sharedMusicAccess = nil
         isPlaying = false
         nowPlaying = nil
         elapsed = 0
@@ -149,14 +166,28 @@ public final class PlayerController: ObservableObject {
             lastError = nil
         case .local(let song, let url):
             playResolved(url: url, song: song, sourceLabel: "本地文件")
+        case .shared(let song, let file):
+            do {
+                let access = try file.playbackAccess()
+                playResolved(url: access.url, song: song, sourceLabel: "音乐文件夹", sharedAccess: access)
+            } catch {
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+                sharedMusicAccess = nil
+                nowPlaying = nil
+                reportError(error.localizedDescription)
+            }
         }
     }
 
     /// 播放已解析出的地址（远程 URL 或本地文件 URL）。
-    public func playResolved(url: URL, song: RemoteSong, sourceLabel: String) {
+    public func playResolved(
+        url: URL, song: RemoteSong, sourceLabel: String, sharedAccess: SharedMusicAccess? = nil
+    ) {
         nowPlaying = NowPlaying(title: song.name, artist: song.artistText, isLocal: url.isFileURL, sourceLabel: sourceLabel)
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
+        sharedMusicAccess = sharedAccess
         player.play()
         isPlaying = true
         lastError = nil

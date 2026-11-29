@@ -1,4 +1,4 @@
-# AGENTS — iOS 极简版（`ios/minimal` 分支）
+# AGENTS — iOS 极简版（`ios/mini` 分支）
 
 > 本文件已入库，任何 AI / 机器检出本分支即可读到。根目录 `AGENTS.md`（本地，
 > 不入库）管 macOS 试用版，职责互不覆盖；两边冲突时以各自分支范围为准。
@@ -11,8 +11,11 @@
 - 长辈友好：大字号、大按钮、少层级、无复杂设置、无账号概念（首次替她登录一次即可）；
 - 明确不做：歌单管理、推荐雷达、私人 FM、均衡器、多语言、桌面端功能对齐……
 
-**下一步**（不在本分支范围）：极简版验收后，在此基础上扩展作者自用完整版。
-设计取舍优先「极简版能直接继承」的结构，但**不提前实现**自用版功能。
+完整版在 `ios/full` 独立演进。Mini 使用原有 App Store Connect 记录
+`com.alger.music.ios.minimal`，继续使用原测试组和安装身份。
+
+「已下载 → 音乐文件夹」支持关联「文件」里的目录（例如 VLC）。可以直接播放、
+改名、在授权目录内移动，或在确认后删除原文件。取消关联只移除授权记录。
 
 ## 技术路线（已定，勿再讨论）
 
@@ -54,7 +57,7 @@ sh scripts/test-ios-swift.sh
 
 # 3) iOS 应用构建
 sh scripts/build-ios-app.sh sim                    # 模拟器 Debug（不签名）
-sh scripts/build-ios-app.sh device                 # 真机 Debug（Team 9SVGN86A32 自动签名）
+sh scripts/build-ios-app.sh device                 # 真机 Debug（Team MFMGY838LG 自动签名）
 sh scripts/build-ios-app.sh device --install       # 真机构建并安装（devicectl）
 
 # 4) Rust 侧测试
@@ -74,7 +77,7 @@ cargo test --manifest-path crates/alger-ffi/Cargo.toml
      不可靠；
    - 后台播放：`UIBackgroundModes: audio` + AVAudioSession `.playback`；
    - 登录：WKWebView 只用于登录页，取 `MUSIC_U` Cookie 交桥接校验后落盘。
-3. **签名**：Team `9SVGN86A32`、开发签名；bundle id `com.alger.music.ios.minimal`
+3. **签名**：Team `MFMGY838LG`、自动签名；bundle id `com.alger.music.ios.minimal`
    （不与 Tauri 版 `com.alger.music.ios` 冲突）。
 4. **不破坏既有资产**：`dist/`、`~/Library` 用户数据、`.tools/` 一律不碰；
    Tauri iOS 工程不改不删。

@@ -65,10 +65,13 @@ final class PlaybackAudioDiagnosticsTests: XCTestCase {
             origin: .local(path: "/definitely/missing/track.wav")
         )])
 
+        // 等 **播放器自己的信号**（`errorMessage`）：
+        // 直接读 `AVPlayerItem.status` 会与播放器的 KVO 处理赛跑
+        // （状态先变、错误还没落到播放器上），断言就成了假失败。
         let failed = await waitForPlayback(timeout: 15) {
-            player.errorMessage != nil || player.currentPlayerItem?.status == .failed
+            player.errorMessage != nil
         }
-        XCTAssertTrue(failed, "加载失败必须能被观察到（错误提示或播放项失败）")
+        XCTAssertTrue(failed, "加载失败必须能被观察到（给出明确的错误信息）")
         XCTAssertFalse(player.isPlaying, "加载失败后不得继续假装在播放")
         XCTAssertNotNil(player.errorMessage, "加载失败必须给出明确的错误信息")
     }

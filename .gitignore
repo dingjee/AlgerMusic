@@ -11,8 +11,12 @@ src-tauri/gen/schemas/
 # 原生桥接 / 核心 crate 的独立构建目录（Package.resolved / Cargo.lock 入库保留）
 crates/alger-core/target/
 crates/alger-bridge/target/
+crates/alger-ffi/target/
 # SwiftPM 原生端构建目录（Package.resolved 入库保留）
 native/macos/.build/
+native/ios/.build/
+native/ios/libs/
+native/ios/App/*.xcodeproj/
 
 # Tauri iOS 生成工程：工程配置 / 源码 / assets 入库，
 # 仅忽略构建产物与缓存（libapp.a、CocoaPods、DerivedData 等）

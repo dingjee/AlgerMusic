@@ -359,6 +359,21 @@ final class AppModel: ObservableObject {
     @Published private(set) var isLoadingArtistDetail = false
     @Published private(set) var isLoadingAlbumDetail = false
 
+    // MARK: - Spotify 导入
+
+    /// 导入的歌单（**最近更新的在前**；来自 `environment.spotify`）。
+    @Published private(set) var spotifyPlaylists: [SpotifyImportedPlaylist] = []
+    /// 导入的关注艺人（**只记录**：本次不做艺人浏览界面）。
+    @Published private(set) var spotifyArtists: [SpotifyImportedArtist] = []
+    /// 已确认的匹配（键 = Spotify 条目的匹配键）。
+    @Published private(set) var spotifyMatches: [String: SpotifyConfirmedMatch] = [:]
+    /// 导入库的问题（读盘 / 保存失败；界面要如实显示）。
+    @Published private(set) var spotifyIssue: String?
+    /// 解析完成、**等待用户确认** 的导入草稿（未确认前不落盘）。
+    @Published private(set) var spotifyDraft: SpotifyImportSummary?
+    /// 正在读取 / 解析用户选中的导出文件。
+    @Published private(set) var isReadingSpotifyFiles = false
+
     // MARK: - 推荐雷达
 
     /// 推荐雷达状态（**按分区**：探索 / 每个歌单各一份）。
@@ -417,6 +432,11 @@ final class AppModel: ObservableObject {
         player.onUserPause = { [weak self] in
             guard let self, self.fmSession.isRequestInFlight else { return }
             self.fmPauseRequested = true
+        }
+        // **备用音源真的开始播放** → 一次性提示（warning toast，几秒后自动消失）。
+        // 诊断 **不**长期挂在艺人后面：那里是正常音源标签的位置。
+        player.onPlaybackStartedWithDiagnostic = { [weak self] message in
+            self?.banner = .warning(message)
         }
         // 恢复 **上次选择的播放顺序**（顺序 / 随机），旧 `native.json` 没有这个
         // 字段时按顺序播放（宽容解码，不会报废旧数据）。
@@ -519,6 +539,9 @@ final class AppModel: ObservableObject {
         subscribeBridgeEvents()
         await refreshSession()
         refreshLibrary()
+        // **Spotify 导入库**：读盘恢复（重启后无需联网即可浏览已导入的歌单）。
+        environment.spotify.load()
+        refreshSpotifyImport()
         await refreshDownloads()
         // **公开推荐歌单只在探索页加载**（匿名可用，不在这里串行挡住私人 FM）。
         if isLoggedIn {
@@ -1904,6 +1927,165 @@ final class AppModel: ObservableObject {
             return nil
         }
         return (entry.title, entry.badge)
+    }
+
+    // MARK: - Spotify 导入
+
+    /// 从导入库刷新界面状态（读盘 / 保存问题也一并带出）。
+    ///
+    /// - **保存错误优先**：写盘失败是「用户刚做的操作没生效」，
+    ///   比读盘问题更紧急，因此排在前面。
+    func refreshSpotifyImport() {
+        spotifyPlaylists = environment.spotify.playlists
+        spotifyArtists = environment.spotify.artists
+        spotifyMatches = environment.spotify.matches
+        spotifyIssue = environment.spotify.saveIssue ?? environment.spotify.loadIssue
+    }
+
+    /// 读取用户选中的导出文件 → 解析成 **草稿**。
+    ///
+    /// - **不落库**：草稿要用户点「导入」才写入（未确认的解析结果不会污染导入库）；
+    /// - 单个文件读失败 **不中断整批**（问题进草稿的 `issues`）。
+    func importSpotifyFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        isReadingSpotifyFiles = true
+        defer { isReadingSpotifyFiles = false }
+        let reads = await Task.detached(priority: .userInitiated) {
+            SpotifyFileReader.read(urls)
+        }.value
+        var summary = await Task.detached(priority: .userInitiated) {
+            SpotifyDataParser.aggregate(reads.files)
+        }.value
+        summary.issues.append(contentsOf: reads.issues)
+        spotifyDraft = summary
+        if summary.hasContent {
+            banner = .info("已解析 \(summary.fileCount) 个文件，确认后导入")
+        } else {
+            banner = .warning("选中的文件里没有可导入的 Spotify 歌单")
+        }
+    }
+
+    /// 确认导入草稿（**幂等**：重复导入同一份不会产生重复条目）。
+    ///
+    /// - **落盘失败**：草稿 **保留**（可重试），内存已回滚，**不显示成功**。
+    func confirmSpotifyImport() {
+        guard let draft = spotifyDraft else { return }
+        let result = environment.spotify.apply(draft)
+        refreshSpotifyImport()
+        guard result.succeeded else {
+            banner = .error(result.write.message ?? "导入失败，没有写入本机")
+            return
+        }
+        spotifyDraft = nil
+        banner = .info(Self.spotifyOutcomeText(result.counts))
+    }
+
+    /// 放弃草稿（**不落库**）。
+    func discardSpotifyDraft() {
+        spotifyDraft = nil
+    }
+
+    /// 确认一条 **网易侧** 匹配（用户显式选择之后才落地）。
+    ///
+    /// - Returns: 是否真的落盘（false = 已回滚，界面不会显示「已匹配」）。
+    @discardableResult
+    func confirmSpotifyMatch(key: String, song: RemoteSong) -> Bool {
+        let write = environment.spotify.confirmMatch(key: key, song: song)
+        refreshSpotifyImport()
+        guard write.succeeded else {
+            banner = .error(write.message ?? "保存匹配失败")
+            return false
+        }
+        banner = .info("已确认匹配：\(song.name)")
+        return true
+    }
+
+    /// 确认一条 **本机文件** 匹配。
+    @discardableResult
+    func confirmSpotifyMatch(key: String, track: TrackRecord) -> Bool {
+        let write = environment.spotify.confirmMatch(key: key, track: track)
+        refreshSpotifyImport()
+        guard write.succeeded else {
+            banner = .error(write.message ?? "保存匹配失败")
+            return false
+        }
+        banner = .info("已确认匹配：\(track.displayTitle)")
+        return true
+    }
+
+    /// 清除一条匹配（回到未匹配状态，可以重新匹配）。
+    func clearSpotifyMatch(key: String) {
+        let write = environment.spotify.clearMatch(key: key)
+        refreshSpotifyImport()
+        if !write.succeeded {
+            banner = .error(write.message ?? "保存失败，匹配没有清除")
+        }
+    }
+
+    /// 删除一个导入歌单（**只删导入记录**，不碰任何已下载文件）。
+    ///
+    /// - **落盘失败** → 歌单仍在列表里（内存已回滚），不显示删除成功。
+    /// - **不改主界面的导航**（Spotify 只在设置里的 sheet 里出现）。
+    func removeSpotifyPlaylist(id: String) {
+        let write = environment.spotify.removePlaylist(id: id)
+        refreshSpotifyImport()
+        guard write.succeeded else {
+            banner = .error(write.message ?? "删除失败，导入歌单没有删除")
+            return
+        }
+        banner = .info("已删除导入歌单")
+    }
+
+    /// 一个导入歌单里 **已确认匹配** 的条目数。
+    func spotifyMatchedCount(_ playlist: SpotifyImportedPlaylist) -> Int {
+        environment.spotify.matchedCount(of: playlist)
+    }
+
+    /// 导入歌单的 **已匹配队列**（原曲序；本机文件已消失的条目跳过）。
+    ///
+    /// - Returns: 队列项 + 每个 **原始行号** 在队列里的位置
+    ///   （重复曲目各自定位：点第 N 行从队列第 N 个位置开始）。
+    func spotifyMatchedQueue(_ playlist: SpotifyImportedPlaylist) -> SpotifyMatchedQueue.Result {
+        SpotifyMatchedQueue.build(
+            playlist: playlist,
+            matches: spotifyMatches,
+            localTrack: { path in
+                // 本机文件不在了 → 跳过这条（不留悬空队列项）。
+                guard FileManager.default.fileExists(atPath: path) else { return nil }
+                return environment.index.track(path: path)
+            }
+        )
+    }
+
+    /// 播放导入歌单里 **已确认匹配** 的曲目（按原曲序）。
+    func playSpotifyMatched(_ items: [PlaybackItem], startAt index: Int = 0) {
+        guard !items.isEmpty else { return }
+        setPlaybackContext(.none)
+        Task { await player.replaceQueue(items, startAt: index) }
+    }
+
+    /// 导入结果的一行汇总。
+    static func spotifyOutcomeText(_ outcome: SpotifyImportStore.ImportOutcome) -> String {
+        var parts: [String] = []
+        if outcome.newPlaylists > 0 {
+            parts.append("新增 \(outcome.newPlaylists) 个歌单")
+        }
+        if outcome.updatedPlaylists > 0 {
+            parts.append("更新 \(outcome.updatedPlaylists) 个歌单")
+        }
+        if outcome.unchangedPlaylists > 0 {
+            parts.append("\(outcome.unchangedPlaylists) 个歌单没有变化")
+        }
+        if outcome.newArtists > 0 {
+            parts.append("新增 \(outcome.newArtists) 个艺人")
+        }
+        if outcome.updatedArtists > 0 {
+            parts.append("更新 \(outcome.updatedArtists) 个艺人")
+        }
+        if outcome.unchangedArtists > 0 {
+            parts.append("\(outcome.unchangedArtists) 个艺人没有变化")
+        }
+        return parts.isEmpty ? "没有可导入的内容" : "导入完成：" + parts.joined(separator: "，")
     }
 
     // MARK: - 设置

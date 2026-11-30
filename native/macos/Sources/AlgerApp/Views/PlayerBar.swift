@@ -6,6 +6,8 @@ struct PlayerBar: View {
     @EnvironmentObject private var model: AppModel
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
+    /// 歌词面板开关（**独立挂载的 popover**，不进导航）。
+    @State private var showLyrics = false
 
     var body: some View {
         HStack(spacing: 16) {
@@ -24,6 +26,8 @@ struct PlayerBar: View {
                         .font(.callout)
                         .lineLimit(1)
                     if let current = model.player.current {
+                        // **只放正常音源标签**（例如「GD 音乐台」）：
+                        // 真实服务诊断不长期挂在这里（它是一次性提示）。
                         Text("\(current.artist)\(model.player.sourceDescription.isEmpty ? "" : " · \(model.player.sourceDescription)")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -32,6 +36,20 @@ struct PlayerBar: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            // **阻断错误**（整首完全播不了）：**单独显示**，常驻到
+            // 换曲 / 重试成功 / 停止 / 清空队列为止。
+            if let error = model.player.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 260, alignment: .leading)
+                    .help(error)
+                    .accessibilityLabel("播放失败：\(error)")
+            }
 
             // 传输控制
             HStack(spacing: 14) {
@@ -98,6 +116,21 @@ struct PlayerBar: View {
                     .frame(width: 46, alignment: .leading)
             }
             .frame(maxWidth: .infinity)
+
+            // 歌词入口（**独立挂载的 popover**：不进导航，不影响其他入口）。
+            Button {
+                showLyrics = true
+            } label: {
+                Image(systemName: "text.quote")
+            }
+            .buttonStyle(.plain)
+            .disabled(model.player.current == nil)
+            .help("歌词")
+            .popover(isPresented: $showLyrics, arrowEdge: .bottom) {
+                LyricsPanelView(player: model.player)
+                    .frame(width: 380, height: 480)
+                    .environmentObject(model)
+            }
 
             // 队列入口（**显式访问当前实际队列**：侧栏入口是条件入口）。
             Button {

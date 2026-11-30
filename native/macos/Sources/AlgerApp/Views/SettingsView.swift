@@ -16,6 +16,8 @@ struct SettingsView: View {
     @StateObject private var coordinator = SettingsAutoSaveCoordinator()
     /// 文本框焦点（失焦即提交）。
     @FocusState private var focusedField: TextFieldKind?
+    /// Spotify 导入弹窗（**设置自有**：主界面不出现 Spotify 入口）。
+    @State private var showingSpotifyImport = false
 
     private enum TextFieldKind: Hashable {
         case download
@@ -141,11 +143,41 @@ struct SettingsView: View {
                 Toggle("隐藏网络歌单分组", isOn: hideRemotePlaylistsBinding)
             }
 
+            Section("Spotify 导入") {
+                LabeledContent("导入歌单") {
+                    Button("打开 Spotify 导入…") {
+                        showingSpotifyImport = true
+                    }
+                }
+                Text("从 Spotify 官方「账号 → 隐私 → 下载你的数据」的导出包里选择 "
+                     + "Playlist*.json 导入歌单；导入后可逐首匹配到本机曲库或网易云，"
+                     + "不会自动下载任何音频。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                LabeledContent("已导入") {
+                    Text(model.spotifyPlaylists.isEmpty
+                         ? "还没有导入歌单"
+                         : "\(model.spotifyPlaylists.count) 个歌单")
+                        .font(.callout)
+                }
+                if let issue = model.spotifyIssue {
+                    Label(issue, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section("保存状态") {
                 saveStatus
             }
         }
         .formStyle(.grouped)
+        // **Spotify 导入**：设置自有的弹窗（列表 ⇄ 详情都是弹窗内局部导航）。
+        // 关闭后主窗口仍然停在设置页。
+        .sheet(isPresented: $showingSpotifyImport) {
+            SpotifyImportSheet()
+                .environmentObject(model)
+        }
         .task {
             coordinator.attach(persistence: EnvironmentSettingsPersistence(environment: model.environment))
             coordinator.onSaved = { summary in

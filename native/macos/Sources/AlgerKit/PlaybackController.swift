@@ -82,13 +82,28 @@ public struct PlaybackSource: Equatable {
     public var url: URL
     /// 是否命中本地文件。
     public var isLocal: Bool
-    /// 提示（例如「官方链接不可用，已回退第三方音源」）。
+    /// **音源标签**（展示用；例如「GD 音乐台」）。
+    ///
+    /// **沿用既有的 `note` 字段名**：既有调用方（解析器、测试夹具）不用改。
+    /// 语义上它是「现在用的是哪个音源」，可以长期显示在艺人后面。
     public var note: String?
+    /// **真实服务诊断**（例如「官方接口请求失败：…，已回退第三方音源」）。
+    ///
+    /// 与音源标签 **结构上分开**（**不按文案判断**，也不靠本地化字串猜）：
+    /// - 备用音源 **真的开始播放** 之后 → 作为 **一次性提示**（toast）出现；
+    /// - **不**长期拼在艺人后面（那是音源标签的位置）。
+    public var diagnostic: String?
 
-    public init(url: URL, isLocal: Bool, note: String? = nil) {
+    public init(
+        url: URL,
+        isLocal: Bool,
+        note: String? = nil,
+        diagnostic: String? = nil
+    ) {
         self.url = url
         self.isLocal = isLocal
         self.note = note
+        self.diagnostic = diagnostic
     }
 }
 
@@ -123,8 +138,20 @@ public final class PlayerController: ObservableObject {
     @Published public private(set) var duration: Double = 0
     /// 是否正在解析播放地址。
     @Published public private(set) var isResolving = false
-    /// 当前播放来源说明（本地 / 网络 + 音源）。
+    /// 当前播放来源说明（本地 / 网络 + 音源标签）。
     @Published public private(set) var sourceDescription: String = ""
+    /// 当前播放的 **真实服务诊断**（例如「官方接口请求失败：…，已回退第三方音源」）。
+    ///
+    /// 与 `sourceDescription` **分开**：诊断 **不**长期显示在艺人后面，
+    /// 而是在备用音源 **真的开始播放** 之后作为 **一次性提示** 出现。
+    @Published public private(set) var sourceDiagnostic: String?
+    /// **待消费** 的诊断（**私有**：只给播放器自己用**）。
+    ///
+    /// - `AVPlayer.play()` 只是 **请求** 播放：那一刻提示等于「还没起播就报」；
+    /// - 因此诊断先存这里，等 `timeControlStatus == .playing`
+    ///   （**真的开始播放**）时 **消费一次**（消费后清空，不会重复提示）；
+    /// - 换曲 / 停止 / 失败都要清掉（上一首的诊断不属于新曲目）。
+    private var pendingDiagnostic: String?
     /// 播放顺序模式（顺序 / 随机）。
     ///
     /// 随机模式下 `queue` 的 **显示顺序不变**，只是播放顺序被打乱
@@ -151,6 +178,14 @@ public final class PlayerController: ObservableObject {
     ///
     /// 私人 FM 用它保护用户的暂停：**取批途中用户按了暂停，就不自动接播**。
     public var onUserPause: (() -> Void)?
+    /// **备用音源真的开始播放** 时的回调（**一次播放只调一次**）。
+    ///
+    /// - 只在 **已经开始播放** 之后触发（`timeControlStatus == .playing`；
+    ///   `AVPlayer.play()` 只是 **请求** 播放，那一刻还不算）；
+    /// - 参数是 **真实服务诊断**（例如「官方接口请求失败：…，已回退第三方音源」）；
+    /// - 界面用它弹 **一次性提示**（几秒后自动消失），
+    ///   而不是把诊断长期挂在艺人后面。
+    public var onPlaybackStartedWithDiagnostic: ((String) -> Void)?
 
     // MARK: - 内部
 
@@ -315,6 +350,12 @@ public final class PlayerController: ObservableObject {
         isPlaying = false
         currentTime = 0
         duration = 0
+        // **换曲**：上一首的音源标签 / 诊断 / 阻断错误都不再属于当前曲目
+        // （新曲不能挂着上一首的音源）。
+        sourceDescription = ""
+        sourceDiagnostic = nil
+        pendingDiagnostic = nil
+        errorMessage = nil
     }
 
     /// 播放指定曲目（不在队列里时先入队）。
@@ -548,6 +589,10 @@ public final class PlayerController: ObservableObject {
         currentTime = 0
         duration = 0
         sourceDescription = ""
+        // **停止 / 清空队列**：诊断与阻断错误都不再显示（常驻消息要跟着曲目走）。
+        sourceDiagnostic = nil
+        pendingDiagnostic = nil
+        errorMessage = nil
     }
 
     // MARK: - 内部
@@ -579,15 +624,21 @@ public final class PlayerController: ObservableObject {
             observeStatus(of: playerItem)
             loadedURL = url
             loadedIsLocal = source.isLocal
+            // **音源标签**长期显示；**诊断**先存着（真的起播时才提示一次）。
             sourceDescription = source.isLocal ? "本地文件" : (source.note ?? "网络")
+            sourceDiagnostic = source.diagnostic
+            pendingDiagnostic = source.diagnostic
             duration = item.durationMs > 0 ? Double(item.durationMs) / 1000 : 0
             currentTime = 0
             player.play()
             isPlaying = true
+            // 注意：**这里不提示** —— `play()` 只是请求播放，
+            // 诊断要等 `timeControlStatus == .playing`（真的起播）才消费。
         } catch {
             guard generation == resolutionGeneration, current?.id == item.id else { return }
             isResolving = false
             isPlaying = false
+            pendingDiagnostic = nil
             errorMessage = "无法播放「\(item.title)」：\(Self.describe(error))"
         }
     }
@@ -643,7 +694,14 @@ public final class PlayerController: ObservableObject {
         // 只处理 **当前** 播放项：切歌后旧项的状态变化与当前曲目无关。
         guard item === player.currentItem else { return }
         guard item.status == .failed else { return }
+        reportItemFailure(item)
+    }
+
+    /// 播放项失败 → 停止「假装播放」并给出 **常驻** 的阻断错误。
+    private func reportItemFailure(_ item: AVPlayerItem) {
         isPlaying = false
+        // **起播失败**：待提示的诊断不再提示（没有真的播起来）。
+        pendingDiagnostic = nil
         errorMessage = "播放失败：\(item.error.map(Self.describe) ?? "未知原因")"
     }
 
@@ -676,6 +734,14 @@ public final class PlayerController: ObservableObject {
     }
 
     private func handleProgress(_ seconds: Double) {
+        // **真的开始播放** 才消费诊断（`play()` 只是请求播放）。
+        consumePendingDiagnosticIfPlaying()
+        // 播放项失败 → **及时** 收束（不等 KVO 回调那一跳）：
+        // 阻断错误要立刻常驻在界面上。
+        if let item = player.currentItem, item.status == .failed {
+            reportItemFailure(item)
+            return
+        }
         guard seconds.isFinite else { return }
         currentTime = seconds
         if let item = player.currentItem {
@@ -684,6 +750,17 @@ public final class PlayerController: ObservableObject {
                 duration = assetDuration
             }
         }
+    }
+
+    /// 消费 **待提示的诊断**（**只消费一次**）。
+    ///
+    /// - 条件：`AVPlayer.timeControlStatus == .playing`（**真的在播**）；
+    /// - 消费后立刻清空（暂停 / 继续 / 再播都不会重复提示）。
+    private func consumePendingDiagnosticIfPlaying() {
+        guard let diagnostic = pendingDiagnostic, !diagnostic.isEmpty else { return }
+        guard player.timeControlStatus == .playing else { return }
+        pendingDiagnostic = nil
+        onPlaybackStartedWithDiagnostic?(diagnostic)
     }
 
     private func handleEnd(_ notification: Notification) {
@@ -716,6 +793,8 @@ public final class PlayerController: ObservableObject {
         guard let failed = notification.object as? AVPlayerItem, failed === player.currentItem else { return }
         let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
         isPlaying = false
+        // **播放失败**：待提示的诊断不再提示（没有真的播起来）。
+        pendingDiagnostic = nil
         errorMessage = "播放失败：\(error.map(Self.describe) ?? "未知原因")"
     }
 
@@ -797,12 +876,18 @@ public final class LibraryPlaybackResolver: PlaybackResolving {
             guard let url = URL(string: audio.url) else {
                 throw PlaybackError.invalidSource("播放地址无法解析：\(audio.url)")
             }
+            // **诊断与音源标签分开**：`note` 是正常音源标签（官方接口失败时
+            // 桥接仍会给出实际使用的音源），`diagnostic` 是 **真实服务诊断**
+            // （官方接口请求失败、已回退第三方音源）。两者 **结构上** 分开，
+            // 不靠文案判断。
             let label = audio.sourceLabel.isEmpty ? audio.source : audio.sourceLabel
-            var note = audio.note
-            if !label.isEmpty {
-                note = note.map { "\($0)（\(label)）" } ?? label
-            }
-            return PlaybackSource(url: url, isLocal: false, note: note)
+            let diagnostic = audio.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PlaybackSource(
+                url: url,
+                isLocal: false,
+                note: label.isEmpty ? nil : label,
+                diagnostic: (diagnostic?.isEmpty ?? true) ? nil : diagnostic
+            )
         }
     }
 }

@@ -1,10 +1,16 @@
 # Alger Music
 
 一款网易云音乐第三方客户端。macOS 原生试用版使用 **SwiftUI / AppKit + Rust**；
-iOS 与保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
+iOS 原生版使用 **SwiftUI + Rust**，保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
 
 > 本仓库自 5.2.0 起由 Electron/Vue 版本迁移而来。开发、构建与维护说明见 [`DEV.md`](./DEV.md)。
 > 旧版本保留在 Git 标签 `archive/electron-vue-v5.1.0`（提交 `a6f50e9`）。
+
+## 分支
+
+- `main` 为 macOS 原生版。
+- `ios-mini` 为 iPhone 长辈版。
+- `ios-full` 为 iPhone 和 iPad 完整版。
 
 ## 功能
 
@@ -15,6 +21,7 @@ iOS 与保留的 Web 界面使用 **Tauri 2 + 轻量 TypeScript**。
 - **歌单**
   - 读取「我的歌单」，按完整歌曲 ID 列表补齐全部歌曲（不受默认截断影响）；
   - macOS 本地 M3U8 歌单支持新建、修改、增删歌曲与排序；网络歌单只读，可浏览、播放和下载。
+  - macOS「设置 → Spotify 导入」可导入 Spotify 导出的 JSON 文件，并逐首匹配到本机曲库或网易云。
 - **资料库（macOS）**：本地艺人、专辑使用并列目录列浏览；缺失标签统一归入 `Unrecognized`，标题只显示文件名。登录后可读取已关注艺人。
 - **搜索**：按歌曲名 / 歌手搜索，可直接播放、下载或加入本地歌单 / 临时播放。
 - **播放**：临时播放、上一首 / 下一首、播放 / 暂停和进度拖动；macOS 默认顺序播放，可切换随机并记住上次模式。

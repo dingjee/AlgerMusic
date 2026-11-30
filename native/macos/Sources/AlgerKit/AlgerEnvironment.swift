@@ -36,6 +36,8 @@ public struct AlgerEnvironment {
     public let replacement: DownloadReplacementService
     /// 统一下载流程（**所有下载入口都走这里**：审核 → 登记 → 入队 → 收尾）。
     public let pipeline: DownloadPipeline
+    /// Spotify 导入库（**独立文件**：`<数据根目录>/library/spotify-import.json`）。
+    public let spotify: SpotifyImportStore
     /// 桥接客户端。
     public let client: BridgeClient
     /// 桥接服务。
@@ -112,6 +114,10 @@ public struct AlgerEnvironment {
             bridge: bridge,
             metadataCompletion: DownloadMetadataCompletionFactory.make(client: client)
         )
+        // **Spotify 导入库**：独立文件，与索引 / 应用状态互不覆盖。
+        let spotify = SpotifyImportStore(
+            fileURL: root.appendingPathComponent("library/spotify-import.json", isDirectory: false)
+        )
 
         return AlgerEnvironment(
             bridgeBinary: binary,
@@ -127,6 +133,7 @@ public struct AlgerEnvironment {
             review: review,
             replacement: replacement,
             pipeline: pipeline,
+            spotify: spotify,
             client: client,
             bridge: bridge,
             player: player

@@ -12,6 +12,16 @@ enum ElderUI {
     /// 次要信息。
     static let captionFont = Font.system(size: 15)
 
+    static func roundIcon(_ systemImage: String, isSelected: Bool = false) -> some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 19, weight: .semibold))
+            .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
+            .frame(width: 36, height: 36)
+            .background(Color.primary.opacity(isSelected ? 1 : 0.12), in: Circle())
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+
     /// 大号圆角按钮（最小点击区域 56pt）。
     static func bigButton(title: String, systemImage: String? = nil) -> some View {
         HStack(spacing: 10) {
@@ -23,6 +33,7 @@ enum ElderUI {
         .frame(maxWidth: .infinity)
         .frame(minHeight: 56)
         .padding(.horizontal, 16)
-        .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
+        .foregroundStyle(.primary)
+        .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
     }
 }

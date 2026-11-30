@@ -144,9 +144,6 @@ final class FFIRegistry {
     func failPending(for client: FFIClient, error: FFIClientError) {
         lock.lock()
         let entries = pending.filter { $0.value.client === client }
-        lock.unlock()
-        guard !entries.isEmpty else { return }
-        lock.lock()
         for (id, _) in entries { pending.removeValue(forKey: id) }
         lock.unlock()
         for (_, entry) in entries {
@@ -173,9 +170,26 @@ public final class FFIClient: @unchecked Sendable {
 
     /// 打开实例。`sessionPath` 必须绝对（App 容器内）；否则抛
     /// `.initFailed`（fail closed，绝不回落默认路径）。
-    public init(sessionPath: String) throws {
+    public enum MiniNetwork: Equatable {
+        case offline, wifi, cellular
+    }
+
+    public init(sessionPath: String, guestOnline: Bool? = nil, miniNetwork: MiniNetwork? = nil) throws {
         registry.installHandlerOnce()
-        guard let h = sessionPath.withCString({ alger_ffi_init($0) }) else {
+        let opened = sessionPath.withCString { path in
+            if let miniNetwork {
+                switch miniNetwork {
+                case .offline: return alger_ffi_init_guest(path, false)
+                case .wifi: return alger_ffi_init_mini(path, true)
+                case .cellular: return alger_ffi_init_mini(path, false)
+                }
+            }
+            if let guestOnline {
+                return alger_ffi_init_guest(path, guestOnline)
+            }
+            return alger_ffi_init(path)
+        }
+        guard let h = opened else {
             let reason: String
             if let p = alger_ffi_last_error() {
                 reason = String(cString: p)
@@ -193,21 +207,11 @@ public final class FFIClient: @unchecked Sendable {
     /// 发起一次协议调用，返回响应的 `r` 值（字典 / 数组 / 标量）。
     @discardableResult
     public func call(_ method: String, params: [String: Any] = [:]) async throws -> Any {
-        let h = lockedHandle()
-        let registry = self.registry
         let timeout = callTimeoutSeconds
         return try await withThrowingTaskGroup(of: Any.self) { group in
             group.addTask {
                 try await withCheckedThrowingContinuation { continuation in
-                    let id = registry.registerPending(continuation, client: self)
-                    // 先登记续体再发请求：响应不可能先于登记到达。
-                    let paramsJSON = (try? JSONSerialization.data(withJSONObject: params))
-                        .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
-                    paramsJSON.withCString { p in
-                        method.withCString { m in
-                            alger_ffi_call(h, id, m, p)
-                        }
-                    }
+                    self.submit(method, params: params, continuation: continuation)
                 }
             }
             group.addTask {
@@ -234,14 +238,21 @@ public final class FFIClient: @unchecked Sendable {
 
     /// 关闭：失败所有在途调用，有界收束 Rust 侧（含下载队列）并释放句柄。
     /// 幂等。
-    public func shutdown() {
+    @discardableResult
+    public func shutdown() -> UInt64 {
         handleLock.lock()
-        guard let h = handle else { handleLock.unlock(); return }
+        guard let h = handle else { handleLock.unlock(); return 0 }
         handle = nil
         handleLock.unlock()
         registry.removeClient(self)
         registry.failPending(for: self, error: .closed)
-        alger_ffi_shutdown(h)
+        return alger_ffi_shutdown_counted(h)
+    }
+
+    public var networkBytes: UInt64 {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return handle.map { alger_ffi_network_bytes($0) } ?? 0
     }
 
     /// 当前未完成调用数（诊断 / 测试用）。
@@ -258,12 +269,21 @@ public final class FFIClient: @unchecked Sendable {
         }
     }
 
-    private func lockedHandle() -> UnsafeMutableRawPointer {
+    private func submit(
+        _ method: String, params: [String: Any], continuation: CheckedContinuation<Any, Error>
+    ) {
+        let paramsJSON = (try? JSONSerialization.data(withJSONObject: params))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
         handleLock.lock()
-        let h = handle
-        handleLock.unlock()
-        guard let h else { fatalError("FFIClient 已关闭") }
-        return UnsafeMutableRawPointer(h)
+        defer { handleLock.unlock() }
+        guard let handle else {
+            continuation.resume(throwing: FFIClientError.closed)
+            return
+        }
+        let id = registry.registerPending(continuation, client: self)
+        paramsJSON.withCString { p in
+            method.withCString { m in alger_ffi_call(handle, id, m, p) }
+        }
     }
 }
 

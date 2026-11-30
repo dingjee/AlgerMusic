@@ -21,6 +21,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 MODE="${1:-all}"
+# Match the deployment target in native/ios/App/project.yml for native C dependencies.
+IOS_DEPLOYMENT_TARGET=16.0
 
 FULL_XCODE="/Applications/Xcode.app/Contents/Developer"
 [ -x "$FULL_XCODE/usr/bin/xcodebuild" ] || {
@@ -69,11 +71,11 @@ build_host() {
 }
 
 build_device() {
-  build_slice aarch64-apple-ios ios-device
+  IPHONEOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" build_slice aarch64-apple-ios ios-device
 }
 
 build_sim() {
-  build_slice aarch64-apple-ios-sim ios-sim
+  IPHONEOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" build_slice aarch64-apple-ios-sim ios-sim
 }
 
 case "$MODE" in

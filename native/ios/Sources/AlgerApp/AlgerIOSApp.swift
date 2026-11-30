@@ -1,82 +1,41 @@
-import AlgerKit
 import SwiftUI
 
-/// iOS 极简版入口（妈妈版）：三个页签 —— 找歌 / 正在播放 / 已下载。
 @main
 struct AlgerIOSApp: App {
     @StateObject private var model = AppModel()
-    @State private var showingLogin = false
+    @AppStorage("sharedMusicFolderBookmarks") private var sharedFolderData = Data()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
-            mainTabs
-                .environmentObject(model)
-                .task { await model.bootstrap() }
-        }
-    }
+            TabView(selection: $model.selectedTab) {
+                SearchView()
+                    .tabItem { Label("探索", systemImage: "magnifyingglass") }
+                    .tag(AppModel.Tab.explore)
 
-    private var mainTabs: some View {
-        TabView {
-            Group {
-                if let error = model.fatalError, model.service == nil {
-                    StartupFailureView(message: error)
-                } else if model.session?.loggedIn == true {
-                    SearchView()
-                } else {
-                    loginGate
-                }
+                PlayerView(player: model.player)
+                    .tabItem { Label("播放", systemImage: "play.circle") }
+                    .tag(AppModel.Tab.play)
+
+                DownloadsView()
+                    .tabItem { Label("媒体库", systemImage: "music.note.list") }
+                    .tag(AppModel.Tab.downloads)
             }
-            .tabItem { Label("找歌", systemImage: "magnifyingglass") }
-
-            PlayerView(player: model.player)
-                .tabItem { Label("播放", systemImage: "play.circle") }
-
-            DownloadsView()
-                .tabItem { Label("已下载", systemImage: "arrow.down.circle") }
-        }
-    }
-
-    private var loginGate: some View {
-        VStack(spacing: 24) {
-            Spacer()
-            Image(systemName: "music.note")
-                .font(.system(size: 72))
-                .foregroundStyle(Color.accentColor)
-            Text("Alger Music Mini")
-                .font(.system(size: 34, weight: .bold))
-            Text("登录后就能找歌、听歌和下载")
-                .font(.system(size: 19))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            Spacer()
-            Button {
-                showingLogin = true
-            } label: {
-                ElderUI.bigButton(title: "登录", systemImage: "person.circle")
+            .tint(.primary)
+            .topToast()
+            .environmentObject(model.toasts)
+            .environmentObject(model)
+            .sheet(item: $model.artistSelection) { TrackArtistPage(selection: $0).environmentObject(model) }
+            .task { model.start(sharedFolderData: sharedFolderData) }
+            .onChange(of: sharedFolderData) { model.updateSharedFolders($0) }
+            .onChange(of: model.selectedTab) { tab in
+                model.toasts.dismissOnFocusLoss()
+                if tab == .play { model.refreshLocalQueue() }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 40)
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { model.refreshLocalQueue() }
+                else { model.toasts.dismissOnFocusLoss() }
+            }
         }
-        .sheet(isPresented: $showingLogin) {
-            LoginView().environmentObject(model)
-        }
-    }
-}
-
-/// 启动失败（桥接起不来等）：给出明确原因与重试。
-struct StartupFailureView: View {
-    let message: String
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Text("启动失败").font(.system(size: 26, weight: .bold))
-            Text(message)
-                .font(ElderUI.captionFont)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-        }
-        .padding()
     }
 }

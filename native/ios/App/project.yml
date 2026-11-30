@@ -19,8 +19,8 @@ settings:
     #   "No Account for Team" / "No Team Found in Archive"。
     DEVELOPMENT_TEAM: MFMGY838LG
     SWIFT_VERSION: "5.9"
-    CURRENT_PROJECT_VERSION: "5.3.1"
-    MARKETING_VERSION: "5.3.1"
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.9.0"
 
 targets:
   AlgerMusicMinimal:
@@ -59,7 +59,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "5.3.1"
+        MARKETING_VERSION: "0.9.0"
         # 构建号默认 1；TestFlight 构建由脚本用 CURRENT_PROJECT_VERSION=… 覆盖
         #（App Store Connect 要求构建号递增）。
         CURRENT_PROJECT_VERSION: "1"

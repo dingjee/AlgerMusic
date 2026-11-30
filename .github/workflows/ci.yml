@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/rust-tauri-macos]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

@@ -166,6 +166,29 @@ pub struct DlQueue {
     last_error: parking_lot::RwLock<Option<String>>,
 }
 
+pub struct DownloadCandidate {
+    pub url: String,
+    pub source: Option<String>,
+}
+
+enum TransferError {
+    Source(String),
+    Storage(String),
+    Shutdown,
+}
+
+fn validate_download(path: &Path, expected_ms: i64) -> Result<String, TransferError> {
+    let tags = crate::tags::read_meta(path)
+        .map_err(|_| TransferError::Source("音源返回了无法读取的音频".into()))?;
+    if !matches!(tags.codec.as_str(), "mp3" | "flac" | "aac" | "alac" | "pcm")
+        || tags.sample_rate == 0 || tags.duration_ms == 0
+        || !crate::best::recording_duration_matches(expected_ms, tags.duration_ms)
+    {
+        return Err(TransferError::Source("音源返回了试听片段或时长不匹配的录音".into()));
+    }
+    Ok(tags.format)
+}
+
 impl DlQueue {
     /// 打开队列并载入持久化状态。
     ///
@@ -579,6 +602,26 @@ impl DlQueue {
         source: Option<String>,
         targets: Vec<String>,
     ) -> Result<String, String> {
+        self.enqueue_candidates(
+            id, name, artist, album, duration_ms, dir, targets,
+            vec![DownloadCandidate { url: url.to_owned(), source }], false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_candidates(
+        self: &Arc<Self>,
+        id: i64,
+        name: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: i64,
+        dir: &Path,
+        targets: Vec<String>,
+        candidates: Vec<DownloadCandidate>,
+        validate_audio: bool,
+    ) -> Result<String, String> {
+        let source = candidates.first().ok_or("没有可下载的音源")?.source.clone();
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("创建下载目录失败（{}）：{}", dir.display(), e))?;
         if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
@@ -617,12 +660,11 @@ impl DlQueue {
             self.reserve(task)?;
             let queue = Arc::clone(self);
             let dir = dir.to_path_buf();
-            let url = url.to_string();
             let name = name.to_string();
             let artist = artist.to_string();
             // 独立 tokio 任务执行；结果通过 mutate 写回并持久化
             tokio::spawn(async move {
-                queue.run(id, &name, &artist, &url, &dir).await;
+                queue.run(id, &name, &artist, &dir, candidates, validate_audio, duration_ms).await;
             });
             Ok(())
         })();
@@ -632,7 +674,11 @@ impl DlQueue {
         spawned.map(|_| "queued".to_string())
     }
 
-    async fn run(self: Arc<Self>, id: i64, name: &str, artist: &str, url: &str, dir: &Path) {
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        self: Arc<Self>, id: i64, name: &str, artist: &str, dir: &Path,
+        candidates: Vec<DownloadCandidate>, validate_audio: bool, duration_ms: i64,
+    ) {
         // 本进程在途标记：任务结束（成功/失败/取消）时释放，允许再次入队。
         struct ActiveGuard {
             queue: Arc<DlQueue>,
@@ -715,121 +761,32 @@ impl DlQueue {
 
         let tmp = dir.join(format!(".alger-dl-{}.part", id));
 
-        // HTTP 请求必须能被关闭立即取消（审查 E1-2）：响应头迟迟不来时，
-        // 仅靠块边界检查收束不了（client 总超时 1800s）。
-        let resp = {
-            let notified = self.shutdown_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                return self.pause_for_shutdown(id, None);
-            }
-            tokio::select! {
-                r = self.http.get(url).send() => r,
-                _ = notified => {
-                    return self.pause_for_shutdown(id, None);
+        let mut last_error = String::new();
+        let mut transfer = None;
+        for candidate in candidates {
+            self.mutate(id, |task| {
+                task.source = candidate.source;
+                task.downloaded = 0;
+                task.total = 0;
+            });
+            match self.transfer(id, &candidate.url, &tmp, validate_audio, duration_ms).await {
+                Ok(result) => {
+                    transfer = Some(result);
+                    break;
                 }
-            }
-        };
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                return self.fail(id, format!("下载请求失败：{}", e), None);
-            }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            return self.fail(id, format!("下载失败：HTTP {}", status.as_u16()), None);
-        }
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let total = resp.content_length().unwrap_or(0);
-        self.mutate(id, |t| {
-            t.status = STATUS_RUNNING.into();
-            t.total = total;
-        });
-
-        let mut extension = guess_extension(&content_type, url);
-        let mut file = match tokio::fs::File::create(&tmp).await {
-            Ok(f) => f,
-            Err(e) => return self.fail(id, format!("写入临时文件失败：{}", e), None),
-        };
-
-        use futures_util::StreamExt;
-        let stream = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut last_emit = std::time::Instant::now();
-        let mut head: Vec<u8> = Vec::new();
-        futures_util::pin_mut!(stream);
-        loop {
-            // 关闭收束：块边界响应取消（最长约 100ms 粒度）
-            if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                return self.pause_for_shutdown(id, Some(&tmp));
-            }
-            let chunk = tokio::select! {
-                c = stream.next() => c,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
-            };
-            let chunk = match chunk {
-                Some(Ok(c)) => c,
-                Some(Err(e)) => {
-                    return self.fail(id, format!("下载中断：{}", e), Some(&tmp));
+                Err(TransferError::Source(error)) => {
+                    last_error = error;
+                    let _ = std::fs::remove_file(&tmp);
                 }
-                None => break,
-            };
-            if head.len() < 16 {
-                let need = 16 - head.len();
-                head.extend_from_slice(&chunk[..chunk.len().min(need)]);
-                if let Some(detected) = detect_extension(&head) {
-                    extension = detected.to_string();
-                }
-            }
-            if let Err(e) = file.write_all(&chunk).await {
-                return self.fail(id, format!("写入文件失败：{}", e), Some(&tmp));
-            }
-            downloaded += chunk.len() as u64;
-            if last_emit.elapsed() >= std::time::Duration::from_millis(400) {
-                last_emit = std::time::Instant::now();
-                self.mutate(id, |t| {
-                    t.downloaded = downloaded;
-                    t.total = total;
-                });
+                Err(TransferError::Storage(error)) => return self.fail(id, error, Some(&tmp)),
+                Err(TransferError::Shutdown) => return self.pause_for_shutdown(id, Some(&tmp)),
             }
         }
-        if let Err(e) = file.flush().await {
-            return self.fail(id, format!("写入文件失败：{}", e), Some(&tmp));
-        }
-        drop(file);
-
-        if downloaded == 0 {
-            return self.fail(id, "下载内容为空".into(), Some(&tmp));
-        }
-        // 完整性：声明长度与实际收到不一致即失败（截断保护，审查 P1-5）
-        if total > 0 && downloaded != total {
-            return self.fail(
-                id,
-                format!(
-                    "下载不完整：实际收到 {} 字节，声明 {} 字节",
-                    downloaded, total
-                ),
-                Some(&tmp),
-            );
-        }
-        if let Ok(m) = std::fs::metadata(&tmp) {
-            if m.len() != downloaded {
-                return self.fail(
-                    id,
-                    format!("落盘文件大小 {} 与实际收到 {} 不一致", m.len(), downloaded),
-                    Some(&tmp),
-                );
-            }
-        }
-        if crate::sources::looks_like_document(&head) {
-            return self.fail(id, "下载到的不是音频（返回了网页/JSON）".into(), Some(&tmp));
+        let Some((extension, downloaded, total)) = transfer else {
+            return self.fail(id, last_error, Some(&tmp));
+        };
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.pause_for_shutdown(id, Some(&tmp));
         }
 
         // 内容摘要（审查 E1-6）：与 path + 大小一起构成「这份文件确实是
@@ -875,6 +832,105 @@ impl DlQueue {
             t.path = final_target.to_string_lossy().to_string();
             t.digest = digest.clone();
         });
+    }
+
+    async fn transfer(
+        &self, id: i64, url: &str, tmp: &Path, validate_audio: bool, duration_ms: i64,
+    ) -> Result<(String, u64, u64), TransferError> {
+        use futures_util::StreamExt;
+        use std::time::{Duration, Instant};
+
+        let idle_limit = Duration::from_secs(15);
+        let shutdown = self.shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(TransferError::Shutdown);
+        }
+
+        let request = async {
+            let request = self.http.get(url).send();
+            if validate_audio {
+                tokio::time::timeout(idle_limit, request).await
+                    .map_err(|_| TransferError::Source("下载连接超时".into()))?
+            } else {
+                request.await
+            }
+            .map_err(|error| TransferError::Source(format!("下载请求失败：{}", error.without_url())))
+        };
+        let response = tokio::select! {
+            result = request => result?,
+            _ = &mut shutdown => return Err(TransferError::Shutdown),
+        };
+        let status = response.status();
+        if !status.is_success() || (validate_audio && status == reqwest::StatusCode::PARTIAL_CONTENT) {
+            return Err(TransferError::Source(format!("下载失败：HTTP {}", status.as_u16())));
+        }
+        let content_type = response.headers().get("content-type")
+            .and_then(|value| value.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if validate_audio && crate::sources::is_not_audio_content_type(&content_type) {
+            return Err(TransferError::Source("音源没有返回音频".into()));
+        }
+        let total = response.content_length().unwrap_or(0);
+        self.mutate(id, |task| task.total = total);
+
+        let mut file = tokio::fs::File::create(tmp).await
+            .map_err(|error| TransferError::Storage(format!("写入临时文件失败：{error}")))?;
+        let stream = response.bytes_stream();
+        futures_util::pin_mut!(stream);
+        let mut head = Vec::new();
+        let mut downloaded = 0u64;
+        let mut last_emit = Instant::now();
+        loop {
+            let next_chunk = async {
+                if validate_audio {
+                    tokio::time::timeout(idle_limit, stream.next()).await
+                        .map_err(|_| TransferError::Source("下载长时间无响应".into()))
+                } else {
+                    Ok(stream.next().await)
+                }
+            };
+            let chunk = tokio::select! {
+                result = next_chunk => result?,
+                _ = &mut shutdown => return Err(TransferError::Shutdown),
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk.map_err(|error| TransferError::Source(format!("下载中断：{}", error.without_url())))?;
+            if head.len() < 16 {
+                head.extend_from_slice(&chunk[..chunk.len().min(16 - head.len())]);
+            }
+            file.write_all(&chunk).await
+                .map_err(|error| TransferError::Storage(format!("写入文件失败：{error}")))?;
+            downloaded += chunk.len() as u64;
+            if last_emit.elapsed() >= Duration::from_millis(400) {
+                last_emit = Instant::now();
+                self.mutate(id, |task| task.downloaded = downloaded);
+            }
+        }
+        file.flush().await
+            .map_err(|error| TransferError::Storage(format!("写入文件失败：{error}")))?;
+        drop(file);
+
+        if downloaded == 0 || (total > 0 && downloaded != total) {
+            return Err(TransferError::Source("下载内容为空或不完整".into()));
+        }
+        if let Ok(metadata) = std::fs::metadata(tmp) {
+            if metadata.len() != downloaded {
+                return Err(TransferError::Storage("落盘文件大小与下载大小不一致".into()));
+            }
+        }
+        if crate::sources::looks_like_document(&head) {
+            return Err(TransferError::Source("下载到的不是音频（返回了网页/JSON）".into()));
+        }
+        let extension = if validate_audio {
+            let path = tmp.to_path_buf();
+            tokio::task::spawn_blocking(move || validate_download(&path, duration_ms)).await
+                .map_err(|_| TransferError::Storage("音频校验中断".into()))??
+        } else {
+            detect_extension(&head).map(str::to_owned)
+                .unwrap_or_else(|| guess_extension(&content_type, url))
+        };
+        Ok((extension, downloaded, total))
     }
 
     /// 落位必须发生在 **准确的 planned path**（不覆盖已有文件）。
@@ -1234,6 +1290,63 @@ mod tests {
 
     fn noop_sink() -> EventSink {
         Arc::new(|_| {})
+    }
+
+    #[tokio::test]
+    async fn verified_download_tries_the_next_source_without_publishing_the_short_clip() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        fn wave(seconds: u32) -> Vec<u8> {
+            let data_len = seconds * 16_000;
+            let mut audio = Vec::new();
+            audio.extend(b"RIFF");
+            audio.extend((36 + data_len).to_le_bytes());
+            audio.extend(b"WAVEfmt ");
+            audio.extend(16u32.to_le_bytes());
+            audio.extend(1u16.to_le_bytes());
+            audio.extend(1u16.to_le_bytes());
+            audio.extend(8_000u32.to_le_bytes());
+            audio.extend(16_000u32.to_le_bytes());
+            audio.extend(2u16.to_le_bytes());
+            audio.extend(16u16.to_le_bytes());
+            audio.extend(b"data");
+            audio.extend(data_len.to_le_bytes());
+            audio.resize(44 + data_len as usize, 0);
+            audio
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for duration in [2, 40] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let _ = stream.read(&mut [0u8; 1024]).unwrap();
+                let audio = wave(duration);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len()).unwrap();
+                stream.write_all(&audio).unwrap();
+            }
+        });
+        let fixture = test_dir("verified-download-fallback");
+        let queue = Arc::new(DlQueue::open(&fixture, noop_sink()).unwrap());
+        let directory = fixture.join("audio");
+        let candidates = ["short", "full"].map(|source| DownloadCandidate {
+            url: format!("http://{addr}/{source}.wav"), source: Some(source.into()),
+        });
+        queue.enqueue_candidates(42, "Track", "Artist", "", 40_000, &directory, vec![], candidates.into(), true)
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue.is_active(42) { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        server.join().unwrap();
+        let task = queue.task(42).unwrap();
+        assert_eq!(task.status, STATUS_DONE, "{:?}", task.error);
+        assert_eq!(task.source.as_deref(), Some("full"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(crate::tags::read_meta(Path::new(&task.path)).unwrap().duration_ms, 40_000);
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     /// 故障注入用：把目录临时改成 **只读**（制造落盘失败），

@@ -9,6 +9,8 @@
 //! - `alger_ffi_init(session_path)` → 不透明句柄（` *mut AlgerFfi`）；
 //!   `session_path` 必须是 **UTF-8 绝对路径**（App 容器内，Swift 提供；
 //!   fail closed，不合法返回 null，原因经 `alger_ffi_last_error()` 取）。
+//! - `alger_ffi_init_guest(session_path, online)` opens Mini's guest bridge.
+//!   With `online` false, the bridge accepts only local commands.
 //! - `alger_ffi_call(h, id, method, params_json)`：入队一次请求；
 //!   **每个 id 恰好一条响应行**（成功 / 业务错误 / ShuttingDown）。
 //! - `alger_ffi_shutdown(h)`：有界等待在途请求，超时回 ShuttingDown 并
@@ -31,7 +33,7 @@ use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use alger_bridge::{dispatch, shutting_down_response, Bridge, Responder};
+use alger_bridge::{dispatch, shutting_down_response, Bridge, BridgeScope, Responder};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -122,7 +124,7 @@ pub struct AlgerFfi {
 }
 
 impl AlgerFfi {
-    fn new(session_path: &str) -> Result<AlgerFfi, String> {
+    fn new(session_path: &str, scope: BridgeScope) -> Result<AlgerFfi, String> {
         let path = std::path::PathBuf::from(session_path);
         if !path.is_absolute() {
             return Err(format!(
@@ -135,7 +137,7 @@ impl AlgerFfi {
             .build()
             .map_err(|e| format!("tokio runtime 构建失败：{e}"))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-        let bridge = Arc::new(Bridge::open(Some(path), tx.clone()));
+        let bridge = Arc::new(Bridge::open_scoped(Some(path), tx.clone(), scope));
         let responder = Responder {
             tx,
             answered: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
@@ -187,7 +189,13 @@ impl AlgerFfi {
         self.shutting_down.store(true, Ordering::SeqCst);
         // 有界等待在途请求完成；超时未答的回 ShuttingDown 并中止任务
         // （与 macOS stdio 版退出路径同语义：每个已接受 id 恰好一个结果）。
-        let deadline = std::time::Instant::now() + exit_wait();
+        // Mini closes the online guest instance when Wi-Fi disappears.
+        let deadline = std::time::Instant::now()
+            + if self.bridge.is_scoped() {
+                std::time::Duration::ZERO
+            } else {
+                exit_wait()
+            };
         loop {
             let pending: Vec<(u64, u64)> =
                 self.in_flight.lock().iter().map(|(s, i)| (*s, *i)).collect();
@@ -244,6 +252,29 @@ impl AlgerFfi {
 /// - 可在 init **之前**注册行回调；事件不会在 init 期间产生。
 #[no_mangle]
 pub extern "C" fn alger_ffi_init(session_path: *const c_char) -> *mut AlgerFfi {
+    open_ffi(session_path, BridgeScope::Standard)
+}
+
+/// Open a guest instance. Pass false to permit only local bridge commands.
+#[no_mangle]
+pub extern "C" fn alger_ffi_init_guest(session_path: *const c_char, online: bool) -> *mut AlgerFfi {
+    let scope = if online { BridgeScope::GuestOnline } else { BridgeScope::GuestOffline };
+    open_ffi(session_path, scope)
+}
+
+/// Open Mini with Wi-Fi privileges or a cellular search and preview scope.
+#[no_mangle]
+pub extern "C" fn alger_ffi_init_mini(session_path: *const c_char, wifi: bool) -> *mut AlgerFfi {
+    let scope = if wifi { BridgeScope::MiniWiFi } else { BridgeScope::MiniCellular };
+    open_ffi(session_path, scope)
+}
+
+#[no_mangle]
+pub extern "C" fn alger_ffi_network_bytes(h: *const AlgerFfi) -> u64 {
+    unsafe { h.as_ref() }.map_or(0, |instance| instance.bridge.network_bytes())
+}
+
+fn open_ffi(session_path: *const c_char, scope: BridgeScope) -> *mut AlgerFfi {
     ok_last_error();
     let Some(raw) = (unsafe { session_path.as_ref() }) else {
         set_last_error("session_path 不能为 null");
@@ -256,7 +287,7 @@ pub extern "C" fn alger_ffi_init(session_path: *const c_char) -> *mut AlgerFfi {
             return std::ptr::null_mut();
         }
     };
-    match AlgerFfi::new(&path) {
+    match AlgerFfi::new(&path, scope) {
         Ok(instance) => Box::into_raw(Box::new(instance)),
         Err(e) => {
             set_last_error(e);
@@ -315,13 +346,19 @@ pub extern "C" fn alger_ffi_call(
 /// 调用后句柄 **立即作废**；Swift 侧必须将变量置 nil 并停止一切调用。
 #[no_mangle]
 pub extern "C" fn alger_ffi_shutdown(handle: *mut AlgerFfi) {
+    alger_ffi_shutdown_counted(handle);
+}
+
+/// Shut down and return the final metered request and response body total.
+#[no_mangle]
+pub extern "C" fn alger_ffi_shutdown_counted(handle: *mut AlgerFfi) -> u64 {
     if handle.is_null() {
-        return;
+        return 0;
     }
-    // SAFETY：调用方保证句柄有效且只 shutdown 一次。
+    // SAFETY: the owner submits the handle exactly once.
     let instance = unsafe { Box::from_raw(handle) };
     instance.shutdown();
-    // 外发发送方随 instance 丢弃，drain 任务自然结束；drop 运行时收束线程。
+    instance.bridge.network_bytes()
 }
 
 /// 最近一次失败的线程局部原因（borrowed；不得 free；下次调用前有效）。
@@ -406,6 +443,21 @@ mod tests {
         assert!(alger_ffi_init(bad.as_ptr() as *const c_char).is_null());
         let err = unsafe { CStr::from_ptr(alger_ffi_last_error()) }.to_string_lossy();
         assert!(err.contains("UTF-8"), "实际：{err}");
+    }
+
+    #[test]
+    fn offline_guest_rejects_network_calls() {
+        let _lock = TEST_LOCK.lock();
+        let (_guard, rx) = HandlerGuard::install();
+        let path = CString::new(temp_session_path("offline-guest")).unwrap();
+        let handle = alger_ffi_init_guest(path.as_ptr(), false);
+        assert!(!handle.is_null());
+        let method = CString::new("net.search").unwrap();
+        let params = CString::new(r#"{"keywords":"test"}"#).unwrap();
+        alger_ffi_call(handle, 7, method.as_ptr(), params.as_ptr());
+        let response = wait_line(&rx, 7);
+        alger_ffi_shutdown(handle);
+        assert_eq!(response["e"]["code"], "WiFiRequired");
     }
 
     #[test]

@@ -133,14 +133,21 @@ public struct SharedMusicFolder: Codable, Equatable, Identifiable, Sendable {
 public struct SharedMusicFile: Identifiable, Equatable, Sendable {
     public let folder: SharedMusicFolder
     public let components: [String]
+    let scannedPath: String
+    let isAvailableLocally: Bool
 
     public var id: String { "\(folder.id.uuidString)/\(components.joined(separator: "/"))" }
     public var filename: String { components.last ?? "" }
     public var title: String { (filename as NSString).deletingPathExtension }
     public var directory: [String] { Array(components.dropLast()) }
 
-    public func playbackAccess() throws -> SharedMusicAccess {
-        try folder.access(to: self)
+    public func playbackAccess(localOnly: Bool = false) throws -> SharedMusicAccess {
+        let access = try folder.access(to: self)
+        if localOnly {
+            let values = try access.url.resourceValues(forKeys: LocalMusicLibrary.availabilityKeys)
+            guard LocalMusicLibrary.isAvailableLocally(values) else { throw SharedMusicError.notDownloaded }
+        }
+        return access
     }
 }
 
@@ -149,12 +156,12 @@ public struct SharedMusicSnapshot: Sendable {
     public let files: [SharedMusicFile]
     public let directories: [[String]]
 
-    private static let audioExtensions: Set<String> = [
+    static let audioExtensions: Set<String> = [
         "mp3", "flac", "m4a", "aac", "wav", "aiff", "aif", "caf", "alac",
     ]
 
     static func scan(root: URL, folder: SharedMusicFolder) throws -> Self {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        let keys = LocalMusicLibrary.availabilityKeys.union([.isDirectoryKey])
         let rootCount = root.standardizedFileURL.pathComponents.count
         var readError: Error?
         guard let entries = FileManager.default.enumerator(
@@ -175,7 +182,12 @@ public struct SharedMusicSnapshot: Sendable {
             if values.isDirectory == true {
                 directories.append(components)
             } else if values.isRegularFile == true, audioExtensions.contains(url.pathExtension.lowercased()) {
-                files.append(SharedMusicFile(folder: folder, components: components))
+                files.append(SharedMusicFile(
+                    folder: folder,
+                    components: components,
+                    scannedPath: url.resolvingSymlinksInPath().path,
+                    isAvailableLocally: LocalMusicLibrary.isAvailableLocally(values)
+                ))
             }
         }
         if let readError { throw readError }
@@ -244,13 +256,14 @@ public final class SharedMusicAccess {
 }
 
 private enum SharedMusicError: LocalizedError {
-    case accessDenied, invalidPath, invalidName
+    case accessDenied, invalidPath, invalidName, notDownloaded
 
     var errorDescription: String? {
         switch self {
         case .accessDenied: return "Allow access to this folder again in Files."
         case .invalidPath: return "The file or folder is no longer available at this location."
         case .invalidName: return "Enter a valid file name."
+        case .notDownloaded: return "此曲目尚未保存在本机。"
         }
     }
 }

@@ -78,20 +78,30 @@ public final class BridgeService {
         return (songs, JSONValue.int(response["total"]) ?? songs.count)
     }
 
-    /// 解析可播放地址（优先网易源，失败回退第三方源）。
-    public func resolve(song: RemoteSong) async throws -> ResolvedAudio {
-        let response = try await client.call("src.resolve", params: ["song": song.bridgePayload])
-        guard let audio = ResolvedAudio.parse(response) else {
+    public func resolve(song: RemoteSong, excluding sources: [String] = []) async throws -> ResolvedAudio {
+        guard let first = try await resolveCandidates(song: song, excluding: sources).first else {
             throw FFIClientError.bridge(code: "Business", message: "没有找到可播放的音源")
         }
-        return audio
+        return first
+    }
+
+    public func resolveCandidates(song: RemoteSong, excluding sources: [String] = []) async throws -> [ResolvedAudio] {
+        let response = try await callDictionary("src.resolve", params: [
+            "song": song.bridgePayload, "bestAvailable": true, "excludeSources": sources,
+        ])
+        guard let first = ResolvedAudio.parse(response) else {
+            throw FFIClientError.bridge(code: "Business", message: "没有找到可播放的音源")
+        }
+        var seen = Set<String>()
+        return ([first] + JSONValue.array(response["candidates"]).compactMap(ResolvedAudio.parse))
+            .filter { seen.insert($0.url).inserted }
     }
 
     // MARK: - 下载
 
     /// 入队下载（`dir` 省略时用会话里的下载目录）。
-    public func enqueueDownload(song: RemoteSong, directory: String? = nil) async throws {
-        var params: [String: Any] = ["song": song.bridgePayload]
+    public func enqueueDownload(song: RemoteSong, directory: String? = nil, excluding sources: [String] = []) async throws {
+        var params: [String: Any] = ["song": song.bridgePayload, "bestAvailable": true, "excludeSources": sources]
         if let directory { params["dir"] = directory }
         _ = try await client.call("dl.enqueue", params: params)
     }
@@ -101,8 +111,8 @@ public final class BridgeService {
         return JSONValue.array(response["tasks"]).compactMap { DownloadTask.parse($0) }
     }
 
-    public func retryDownload(id: Int64) async throws {
-        _ = try await client.call("dl.retry", params: ["id": id])
+    public func retryDownload(id: Int64, excluding sources: [String] = []) async throws {
+        _ = try await client.call("dl.retry", params: ["id": id, "bestAvailable": true, "excludeSources": sources])
     }
 
     public func clearDownloads() async throws {

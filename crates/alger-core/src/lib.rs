@@ -28,6 +28,8 @@ pub mod sources;
 #[path = "../../../src-tauri/src/session.rs"]
 pub mod session;
 
+pub mod best;
+pub mod custom_source;
 pub mod dlq;
 pub mod download;
 pub mod metadata;

@@ -1185,18 +1185,18 @@ cargo run --manifest-path src-tauri/Cargo.toml --example live_probe -- "周杰�
 
 ## iOS Mini TestFlight
 
-`ios/mini` 从原极简版延续，桌面显示名 `Alger Music Mini`，沿用 [Alger Music mini](https://appstoreconnect.apple.com/apps/6832878196/distribution)
+`ios-mini` 从原极简版延续，桌面显示名 `Alger Music Mini`，沿用 [Alger Music mini](https://appstoreconnect.apple.com/apps/6832878196/distribution)
 及原测试组，Bundle ID 为 `com.alger.music.ios.minimal`，签名团队为 `MFMGY838LG`。
 `sh scripts/build-ios-testflight.sh` 生成 `AlgerMusicMinimal.ipa`。
-完整版在 `ios/full`，使用独立的 `com.alger.music.ios.full` 和 [Alger Music Full](https://appstoreconnect.apple.com/apps/6840482645/distribution) 记录。
+完整版在 `ios-full`，使用独立的 `com.alger.music.ios.full` 和 [Alger Music Full](https://appstoreconnect.apple.com/apps/6840482645/distribution) 记录。
 
 可加 `--upload` 通过 Apple API 上传当前分支的构建。脚本读取本机
 `~/.config/alger-music/asc/config.plist` 中的 `KeyID`、`IssuerID` 和 `KeyPath`。
 CI 可以使用 `ASC_KEY_ID`、`ASC_ISSUER_ID` 和 `ASC_KEY_PATH` 环境变量。
-已用只读请求验证两个应用记录，尚未通过此接入上传构建。
+Mini 已通过配置的 App Store Connect API 密钥上传，Family 内测组自动接收构建。
 模拟器构建使用 `sh scripts/build-ios-app.sh sim`，Xcode 27 使用 Device Hub 显示模拟器。
 
-「已下载 → 音乐文件夹」可以关联 iOS「文件」中的 VLC 等目录，原地播放、改名、
+「媒体库 → 共享文件夹」可以关联 iOS「文件」中的 VLC 等目录，原地播放、改名、
 移动和删除音频。移动限定在已授权目录内，删除原文件前需要确认。
 取消关联只移除应用的目录记录，保留原文件。曲库入口可离线使用。
 跨 App 音乐目录的原地播放和管理仍待 VLC 真机验收。

@@ -7,209 +7,561 @@ import Foundation
 /// - **本地文件**：下载完成后可直接播（file:// URL）；
 /// - **后台播放**：iOS 侧配置 `AVAudioSession`（`.playback`），
 ///   App 退到后台仍继续播（Info.plist 需声明 `UIBackgroundModes: audio`）。
+@MainActor
 public final class PlayerController: ObservableObject {
-    /// 当前播放曲目（远程或本地文件）。
     public struct NowPlaying: Equatable {
-        public var title: String
-        public var artist: String
-        public var isLocal: Bool
-        public var sourceLabel: String
-
-        public static func == (lhs: NowPlaying, rhs: NowPlaying) -> Bool {
-            lhs.title == rhs.title && lhs.artist == rhs.artist && lhs.isLocal == rhs.isLocal
-        }
+        public let title: String
+        public let artist: String
+        public let isLocal: Bool
+        public let sourceLabel: String
     }
 
-    /// 队列项（远程曲目或本地文件）。
     public enum QueueItem: Equatable {
         case remote(RemoteSong)
         case local(RemoteSong, url: URL)
         case shared(RemoteSong, file: SharedMusicFile)
 
-        public var title: String {
+        public var song: RemoteSong {
             switch self {
-            case .remote(let song): return song.name
-            case .local(let song, _), .shared(let song, _): return song.name
+            case .remote(let song), .local(let song, _), .shared(let song, _): return song
             }
         }
 
-        public var artist: String {
+        public var title: String { song.name }
+
+        public var localID: String? {
             switch self {
-            case .remote(let song): return song.artistText
-            case .local(let song, _), .shared(let song, _): return song.artistText
+            case .remote: return nil
+            case .local(_, let url): return url.standardizedFileURL.path
+            case .shared(_, let file): return file.id
             }
         }
+
+        public static func sharedFile(_ file: SharedMusicFile) -> Self {
+            let song = RemoteSong(
+                id: 0, name: file.title, artists: [],
+                album: RemoteAlbum(id: 0, name: file.folder.name, picUrl: ""), durationMs: 0
+            )
+            return .shared(song, file: file)
+        }
+    }
+
+    public enum PlaybackOrder: String, CaseIterable {
+        case sequential, shuffled
+    }
+
+    public struct TemporaryAudio {
+        public let url: URL
+        public let sourceLabel: String
+        public let preview: Bool
+
+        public init(url: URL, sourceLabel: String, preview: Bool = false) {
+            self.url = url
+            self.sourceLabel = sourceLabel
+            self.preview = preview
+        }
+    }
+
+    public typealias TemporaryResolver = @MainActor (RemoteSong) async throws -> TemporaryAudio
+    public typealias TemporaryCandidateResolver = @MainActor (RemoteSong) async throws -> [TemporaryAudio]
+
+    private struct TemporaryTrack {
+        let song: RemoteSong
+        let resolve: TemporaryCandidateResolver
     }
 
     @Published public private(set) var queue: [QueueItem] = []
     @Published public private(set) var currentIndex: Int?
+    @Published public private(set) var currentTrack: QueueItem?
     @Published public private(set) var isPlaying = false
     @Published public private(set) var nowPlaying: NowPlaying?
     @Published public private(set) var elapsed: Double = 0
     @Published public private(set) var duration: Double = 0
+    @Published public private(set) var lastError: String?
+    @Published public private(set) var temporaryCount = 0
+    @Published public private(set) var order: PlaybackOrder = .sequential
 
     private let player = AVPlayer()
     private var sharedMusicAccess: SharedMusicAccess?
     private var timeObserver: Any?
-    /// 播放失败原因（如音源不可用）。
-    @Published public private(set) var lastError: String?
+    private var endObservers: [NSObjectProtocol] = []
+    @Published public private(set) var systemPlaybackRate: Float = 0
+    @Published public private(set) var hasStartedCurrentItem = false
+    private var wantsPlayback = false
+    private var resumeAfterInterruption = false
+    private var rateObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var stallWatch: Task<Void, Never>?
+    private var statusObserver: NSKeyValueObservation?
+    private var temporary: [TemporaryTrack] = []
+    private var temporaryCandidates: ArraySlice<TemporaryAudio> = []
+    private var temporaryLoad: Task<Void, Never>?
+    private var previewFile: URL?
+    private var localTime: Double = 0
+    private var localWasPlaying = false
+    private var localIndicesByID: [String: Int] = [:]
+    private var shuffledIDs: [String] = []
+    private var nextShuffledIDs: [String] = []
+
+    public var currentLocalURL: URL? {
+        switch currentTrack {
+        case .local(_, let url): return url
+        case .shared: return sharedMusicAccess?.url
+        default: return nil
+        }
+    }
 
     public init() {
         configureAudioSession()
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
-            queue: .main
-        ) { [weak self] time in
-            guard let self else { return }
-            self.elapsed = time.seconds.isFinite ? time.seconds : 0
-            if let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 {
-                self.duration = d
+        rateObserver = player.observe(\.rate, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.updateSystemPlayback() }
+        }
+        timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.updateSystemPlayback()
+                self?.updateStallWatch()
             }
         }
-        NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: nil,
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] note in
-            guard let self, let item = note.object as? AVPlayerItem, item === self.player.currentItem else { return }
-            self.playNext()
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let time = player.currentTime().seconds
+                elapsed = time.isFinite ? time : 0
+                if let seconds = player.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 {
+                    duration = previewFile == nil ? seconds : min(seconds, 30)
+                }
+            }
+        }
+        for name in [Notification.Name.AVPlayerItemDidPlayToEndTime, .AVPlayerItemFailedToPlayToEndTime] {
+            endObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] notification in
+                guard let item = notification.object as? AVPlayerItem else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, item === player.currentItem else { return }
+                    let expected = currentTrack?.song.durationSeconds ?? 0
+                    let endedEarly = !temporary.isEmpty && previewFile == nil && expected >= 30
+                        && player.currentTime().seconds < expected - min(15, expected / 10)
+                    if name == .AVPlayerItemFailedToPlayToEndTime || endedEarly {
+                        handlePlaybackFailure(item)
+                    } else {
+                        playNext()
+                    }
+                }
+            })
         }
     }
 
     deinit {
+        temporaryLoad?.cancel()
+        stallWatch?.cancel()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
-        NotificationCenter.default.removeObserver(self)
+        for observer in endObservers { NotificationCenter.default.removeObserver(observer) }
+        if let previewFile { try? FileManager.default.removeItem(at: previewFile) }
     }
 
-    // MARK: - 队列
+    public func setOrder(_ order: PlaybackOrder) {
+        guard self.order != order else { return }
+        self.order = order
+        resetShuffle()
+    }
 
-    /// 从指定曲目开始播放（替换队列）。
-    public func play(items: [QueueItem], startAt index: Int) {
-        guard !items.isEmpty, items.indices.contains(index) else { return }
+    public func prepareLocalQueue(_ items: [QueueItem]) {
+        let selected = currentIndex.flatMap { queue.indices.contains($0) ? queue[$0].localID : nil }
+        let indices = Dictionary(items.enumerated().compactMap { index, entry in
+            entry.localID.map { ($0, index) }
+        }, uniquingKeysWith: { first, _ in first })
+        let changed = Set(localIndicesByID.keys) != Set(indices.keys)
+        localIndicesByID = indices
         queue = items
-        currentIndex = index
-        loadCurrent()
-    }
-
-    /// 播放单个远程曲目。
-    public func play(song: RemoteSong) {
-        play(items: [.remote(song)], startAt: 0)
-    }
-
-    /// 播放已下载的本地文件。
-    public func playLocal(song: RemoteSong, url: URL) {
-        play(items: [.local(song, url: url)], startAt: 0)
-    }
-
-    public func playShared(files: [SharedMusicFile], startAt index: Int) {
-        let items: [QueueItem] = files.map { file in
-            let song = RemoteSong(
-                id: 0,
-                name: file.title,
-                artists: [],
-                album: RemoteAlbum(id: 0, name: file.folder.name, picUrl: ""),
-                durationMs: 0
-            )
-            return .shared(song, file: file)
+        currentIndex = selected.flatMap { indices[$0] } ?? items.indices.first
+        if changed { resetShuffle() }
+        guard temporary.isEmpty else {
+            if currentIndex.flatMap({ queue[$0].localID }) != selected { localTime = 0 }
+            return
         }
-        play(items: items, startAt: index)
+        if let currentIndex, items[currentIndex].localID == selected, player.currentItem != nil {
+            currentTrack = items[currentIndex]
+            return
+        }
+        loadLocal(autoplay: false)
+    }
+
+    public func play(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        clearTemporary()
+        currentIndex = index
+        loadLocal()
+    }
+
+    public func enqueueTemporary(_ songs: [RemoteSong], resolve: @escaping TemporaryResolver) {
+        enqueueTemporaryCandidates(songs) { [try await resolve($0)] }
+    }
+
+    public func enqueueTemporaryCandidates(_ songs: [RemoteSong], resolve: @escaping TemporaryCandidateResolver) {
+        guard !songs.isEmpty else { return }
+        let shouldStart = temporary.isEmpty
+        if shouldStart {
+            localTime = elapsed
+            localWasPlaying = isPlaying
+        }
+        temporary.append(contentsOf: songs.map { TemporaryTrack(song: $0, resolve: resolve) })
+        temporaryCount = temporary.count
+        if shouldStart { loadTemporary() }
+    }
+
+    public func stopRemotePlayback() {
+        guard !temporary.isEmpty else { return }
+        clearTemporary()
+        loadLocal(autoplay: localWasPlaying, seekTo: localTime)
+    }
+
+    public func upcomingTracks(limit: Int) -> [QueueItem] {
+        guard limit > 0 else { return [] }
+        let remoteTracks = temporary.dropFirst().prefix(limit).map { QueueItem.remote($0.song) }
+        guard remoteTracks.count < limit, let index = currentIndex, queue.indices.contains(index) else {
+            return remoteTracks
+        }
+
+        // A temporary batch returns to the selected local track before advancing.
+        let offset = temporary.isEmpty ? 1 : 0
+        let count = min(limit - remoteTracks.count, queue.count - offset)
+        guard order == .shuffled, let current = queue[index].localID,
+              let position = shuffledIDs.firstIndex(of: current) else {
+            return remoteTracks + (0..<count).map { queue[(index + offset + $0) % queue.count] }
+        }
+        let ids = shuffledIDs.dropFirst(position + offset).prefix(count)
+        let next = nextShuffledIDs.prefix(count - ids.count)
+        return remoteTracks + (Array(ids) + next).compactMap { id in
+            localIndicesByID[id].map { queue[$0] }
+        }
     }
 
     public func playNext() {
+        if !temporary.isEmpty {
+            advanceTemporary()
+            return
+        }
         guard let index = currentIndex else { return }
-        if index + 1 < queue.count {
-            currentIndex = index + 1
-            loadCurrent()
+        if order == .shuffled, let id = queue[index].localID,
+           let position = shuffledIDs.firstIndex(of: id) {
+            if shuffledIDs.indices.contains(position + 1) {
+                playLocal(id: shuffledIDs[position + 1])
+            } else if queue.count > 1 {
+                shuffledIDs = nextShuffledIDs
+                prepareNextShuffle()
+                if let first = shuffledIDs.first { playLocal(id: first) }
+            } else {
+                play(at: index)
+            }
         } else {
-            stop()
+            play(at: (index + 1) % queue.count)
         }
     }
 
     public func playPrevious() {
-        guard let index = currentIndex, index > 0 else { return }
-        currentIndex = index - 1
-        loadCurrent()
-    }
-
-    public func togglePlayPause() {
-        if isPlaying {
-            player.pause()
-            isPlaying = false
+        if !temporary.isEmpty {
+            stopRemotePlayback()
+            return
+        }
+        guard let index = currentIndex else { return }
+        if order == .shuffled, let id = queue[index].localID,
+           let position = shuffledIDs.firstIndex(of: id), position > 0 {
+            playLocal(id: shuffledIDs[position - 1])
+        } else if order == .sequential, index > 0 {
+            play(at: index - 1)
         } else {
-            guard player.currentItem != nil else { return }
-            player.play()
-            isPlaying = true
+            play(at: index)
         }
     }
 
-    public func stop() {
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        sharedMusicAccess = nil
-        isPlaying = false
-        nowPlaying = nil
-        elapsed = 0
-        duration = 0
-        currentIndex = nil
+    public func togglePlayPause() {
+        if wantsPlayback { pause() } else { resume() }
     }
 
-    // MARK: - 内部
+    public func resume() {
+        guard player.currentItem != nil else {
+            if temporary.isEmpty, let index = currentIndex { play(at: index) }
+            else { wantsPlayback = true }
+            return
+        }
+        resumeAfterInterruption = false
+        wantsPlayback = true
+        activateAudioSession()
+        player.play()
+        isPlaying = true
+        updateStallWatch()
+    }
 
-    private func loadCurrent() {
+    public func pause() {
+        resumeAfterInterruption = false
+        wantsPlayback = false
+        player.pause()
+        isPlaying = false
+        updateStallWatch()
+    }
+
+    public func seek(to seconds: Double) {
+        guard seconds.isFinite, player.currentItem != nil, duration > 0 else { return }
+        let target = min(max(0, seconds), duration)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        elapsed = target
+    }
+
+    public func reportError(_ message: String) {
+        lastError = message
+    }
+
+    private func resetShuffle() {
+        let current = currentIndex.flatMap { queue[$0].localID }
+        shuffledIDs = (current.map { [$0] } ?? []) + queue.compactMap(\.localID).filter { $0 != current }.shuffled()
+        prepareNextShuffle()
+    }
+
+    private func prepareNextShuffle() {
+        guard let last = shuffledIDs.last else {
+            nextShuffledIDs = []
+            return
+        }
+        nextShuffledIDs = shuffledIDs.dropLast().shuffled() + [last]
+    }
+
+    private func playLocal(id: String) {
+        if let index = localIndicesByID[id] { play(at: index) }
+    }
+
+    private func loadLocal(autoplay: Bool = true, seekTo time: Double = 0) {
+        resetItem()
         guard let index = currentIndex, queue.indices.contains(index) else { return }
-        let item = queue[index]
-        switch item {
-        case .remote(let song):
-            nowPlaying = NowPlaying(title: song.name, artist: song.artistText, isLocal: false, sourceLabel: "")
-            // **远程地址解析是异步的**（桥接 src.resolve）：由上层解析后
-            // 调用 `playResolved` 落地；这里只保留占位，避免误播。
-            lastError = nil
-        case .local(let song, let url):
-            playResolved(url: url, song: song, sourceLabel: "本地文件")
-        case .shared(let song, let file):
+        let entry = queue[index]
+        switch entry {
+        case .remote: return
+        case .local(_, let url):
+            load(entry, url: url, label: "本地文件", autoplay: autoplay, seekTo: time)
+        case .shared(_, let file):
             do {
-                let access = try file.playbackAccess()
-                playResolved(url: access.url, song: song, sourceLabel: "音乐文件夹", sharedAccess: access)
+                let access = try file.playbackAccess(localOnly: true)
+                sharedMusicAccess = access
+                load(entry, url: access.url, label: "共享文件夹", autoplay: autoplay, seekTo: time)
             } catch {
-                player.pause()
-                player.replaceCurrentItem(with: nil)
-                sharedMusicAccess = nil
-                nowPlaying = nil
                 reportError(error.localizedDescription)
             }
         }
     }
 
-    /// 播放已解析出的地址（远程 URL 或本地文件 URL）。
-    public func playResolved(
-        url: URL, song: RemoteSong, sourceLabel: String, sharedAccess: SharedMusicAccess? = nil
-    ) {
-        nowPlaying = NowPlaying(title: song.name, artist: song.artistText, isLocal: url.isFileURL, sourceLabel: sourceLabel)
-        let item = AVPlayerItem(url: url)
-        player.replaceCurrentItem(with: item)
-        sharedMusicAccess = sharedAccess
-        player.play()
-        isPlaying = true
+    private func loadTemporary() {
+        temporaryLoad?.cancel()
+        temporaryCandidates = []
+        resetItem()
+        guard let next = temporary.first else { return }
+        wantsPlayback = true
+        temporaryLoad = Task { [weak self] in
+            do {
+                let candidates = try await next.resolve(next.song)
+                guard let self, !Task.isCancelled else {
+                    for candidate in candidates where candidate.preview {
+                        try? FileManager.default.removeItem(at: candidate.url)
+                    }
+                    return
+                }
+                temporaryCandidates = candidates.prefix(5)
+                await tryNextCandidate(for: next.song)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                failTemporary(DownloadStore.describe(error))
+            }
+        }
+    }
+
+    private func tryNextCandidate(for song: RemoteSong, seekTo time: Double = 0) async {
+        while !Task.isCancelled, let candidate = temporaryCandidates.popFirst() {
+            let asset = AVURLAsset(url: candidate.url, options: [AVURLAssetAllowsCellularAccessKey: false])
+            do {
+                let expected = song.durationSeconds
+                try await verify(asset, expected: expected, preview: candidate.preview)
+                try Task.checkCancellation()
+                if candidate.preview { previewFile = candidate.url }
+                load(.remote(song), url: candidate.url, label: candidate.sourceLabel,
+                     autoplay: wantsPlayback, seekTo: time, asset: asset)
+                return
+            } catch {
+                if candidate.preview { try? FileManager.default.removeItem(at: candidate.url) }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        failTemporary("没有可播放的完整音源，请重试")
+    }
+
+    private func verify(_ asset: AVURLAsset, expected: Double, preview: Bool) async throws {
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let duration = try await asset.load(.duration).seconds
+                    let tracks = try await asset.loadTracks(withMediaType: .audio)
+                    let tolerance = min(15, max(1.5, expected / 10))
+                    let matches = preview
+                        ? duration >= min(expected > 0 ? expected / 2 : 10, 10)
+                        : expected <= 0 || (abs(duration - expected) <= tolerance && duration >= expected / 2)
+                    guard !tracks.isEmpty, duration.isFinite, duration > 0, matches
+                    else { throw URLError(.cannotDecodeContentData) }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(8))
+                    asset.cancelLoading()
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                _ = try await group.next()
+            }
+        } onCancel: { asset.cancelLoading() }
+    }
+
+    private func failTemporary(_ message: String) {
+        advanceTemporary(autoplayLocal: localWasPlaying)
+        reportError(message)
+    }
+
+    private func advanceTemporary(autoplayLocal: Bool = true) {
+        temporary.removeFirst()
+        temporaryCount = temporary.count
+        if temporary.isEmpty {
+            clearTemporary()
+            loadLocal(autoplay: autoplayLocal, seekTo: localTime)
+        } else {
+            loadTemporary()
+        }
+    }
+
+    private func clearTemporary() {
+        temporaryLoad?.cancel()
+        temporaryLoad = nil
+        temporary.removeAll()
+        temporaryCandidates = []
+        temporaryCount = 0
+    }
+
+    private func handlePlaybackFailure(_ item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
+        if let track = temporary.first {
+            let time = elapsed
+            let autoplay = wantsPlayback
+            temporaryLoad?.cancel()
+            resetItem()
+            wantsPlayback = autoplay
+            temporaryLoad = Task { [weak self] in
+                await self?.tryNextCandidate(for: track.song, seekTo: time)
+            }
+        } else {
+            pause()
+            reportError("无法播放本地曲目")
+        }
+    }
+
+    private func resetItem() {
+        stallWatch?.cancel()
+        stallWatch = nil
+        statusObserver?.invalidate()
+        statusObserver = nil
+        wantsPlayback = false
+        resumeAfterInterruption = false
+        hasStartedCurrentItem = false
+        systemPlaybackRate = 0
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        if let previewFile { try? FileManager.default.removeItem(at: previewFile) }
+        previewFile = nil
+        sharedMusicAccess = nil
+        currentTrack = nil
+        nowPlaying = nil
+        isPlaying = false
+        elapsed = 0
+        duration = 0
         lastError = nil
     }
 
-    /// 播放失败提示（音源解析失败等）。
-    public func reportError(_ message: String) {
-        lastError = message
-        isPlaying = false
+    private func load(
+        _ entry: QueueItem, url: URL, label: String, autoplay: Bool,
+        seekTo time: Double = 0, asset: AVURLAsset? = nil
+    ) {
+        let item = AVPlayerItem(asset: asset ?? AVURLAsset(url: url, options: [AVURLAssetAllowsCellularAccessKey: false]))
+        if previewFile != nil { item.forwardPlaybackEndTime = CMTime(seconds: 30, preferredTimescale: 600) }
+        player.replaceCurrentItem(with: item)
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor [weak self] in self?.handlePlaybackFailure(item) }
+        }
+        if time > 0 { player.seek(to: CMTime(seconds: time, preferredTimescale: 600)) }
+        currentTrack = entry
+        nowPlaying = NowPlaying(title: entry.title, artist: entry.song.artistText,
+                                isLocal: entry.localID != nil, sourceLabel: label)
+        if autoplay { resume() }
+        else { isPlaying = false }
+        lastError = nil
     }
 
-    // MARK: - 音频会话（iOS）
+    private func updateStallWatch() {
+        guard wantsPlayback, !temporary.isEmpty, player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              let item = player.currentItem
+        else {
+            stallWatch?.cancel()
+            stallWatch = nil
+            return
+        }
+        guard stallWatch == nil else { return }
+        stallWatch = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) }
+            catch { return }
+            self?.handlePlaybackFailure(item)
+        }
+    }
+
+    private func updateSystemPlayback() {
+        guard currentTrack != nil, player.currentItem != nil else { return }
+        let rate = player.timeControlStatus == .playing ? player.rate : 0
+        if systemPlaybackRate != rate { systemPlaybackRate = rate }
+        if rate > 0 {
+            if !hasStartedCurrentItem { hasStartedCurrentItem = true }
+            if !isPlaying { isPlaying = true }
+        } else if player.timeControlStatus == .paused {
+            isPlaying = false
+        }
+    }
 
     private func configureAudioSession() {
         #if os(iOS)
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setActive(true)
-        } catch {
-            // 音频会话失败不阻断界面：播放时仍会尝试。
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        for name in [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification] {
+            endObservers.append(NotificationCenter.default.addObserver(forName: name, object: session, queue: .main) {
+                [weak self] notification in
+                let info = notification.userInfo
+                let interruption = info?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let options = info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let route = info?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if interruption == AVAudioSession.InterruptionType.began.rawValue {
+                        let wasPlaying = wantsPlayback
+                        pause()
+                        resumeAfterInterruption = wasPlaying
+                    } else if interruption == AVAudioSession.InterruptionType.ended.rawValue {
+                        let resumePlayback = resumeAfterInterruption && AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+                        resumeAfterInterruption = false
+                        if resumePlayback { resume() }
+                    } else if route == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                        pause()
+                    }
+                }
+            })
         }
+        #endif
+    }
+
+    private func activateAudioSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(true)
         #endif
     }
 }

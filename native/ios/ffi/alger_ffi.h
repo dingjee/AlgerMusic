@@ -12,6 +12,7 @@
  * - alger_ffi_last_error() 返回借用指针，不得 free。
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,6 +34,13 @@ void alger_ffi_set_handler(AlgerFfiLineHandler handler);
  * （App 容器内，由调用方提供），否则 fail closed。
  */
 void *alger_ffi_init(const char *session_path);
+
+/* Open Mini's guest bridge. Pass false to permit only local commands. */
+void *alger_ffi_init_guest(const char *session_path, bool online);
+void *alger_ffi_init_mini(const char *session_path, bool wifi);
+uint64_t alger_ffi_network_bytes(const void *handle);
+uint64_t alger_ffi_shutdown_counted(void *handle);
+
 
 /*
  * 入队一次协议请求。**每个 id 恰好一条响应行**（成功 / 业务错误 /

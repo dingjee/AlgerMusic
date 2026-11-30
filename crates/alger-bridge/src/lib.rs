@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use alger_core::dlq::{DlQueue, DlTask};
+use alger_core::best::{self, Candidate, ResolvePurpose};
+use alger_core::custom_source::{self, CustomSourceEntry, CustomSourcesStore};
+use alger_core::dlq::{DlQueue, DlTask, DownloadCandidate};
 use alger_core::metadata::{
     ArtworkRequest, FingerprintRequest, LookupRequest, MetadataError, MetadataService,
     ReleaseRequest, SearchRequest,
@@ -72,7 +74,7 @@ pub type Res = Result<Value, BridgeError>;
 /// 供宿主的退出收束使用（bin 的 EOF/shutdown 流程与 FFI 的 shutdown）。
 pub struct Bridge {
     session: SessionStore,
-    client: NeteaseClient,
+    client: Arc<NeteaseClient>,
     resolver: Arc<Resolver>,
     pub dlq: Option<Arc<DlQueue>>,
     /// 在线匹配元信息（MusicBrainz / Cover Art Archive / AcoustID）。
@@ -86,6 +88,17 @@ pub struct Bridge {
     session_generation: std::sync::atomic::AtomicU64,
     /// 扫描取消标志。
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    scope: BridgeScope,
+    custom_sources: Arc<CustomSourcesStore>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BridgeScope {
+    Standard,
+    GuestOffline,
+    GuestOnline,
+    MiniWiFi,
+    MiniCellular,
 }
 
 impl Bridge {
@@ -98,6 +111,36 @@ impl Bridge {
     /// - `outbound`：承载 **所有** 外发协议行（响应与事件），由宿主决定
     ///   落地方式（stdio writer / FFI 回调）。
     pub fn open(session_path: Option<PathBuf>, outbound: mpsc::UnboundedSender<Value>) -> Bridge {
+        Self::open_scoped(session_path, outbound, BridgeScope::Standard)
+    }
+
+    /// Open a guest bridge without loading the saved account into the network client.
+    pub fn open_guest(
+        session_path: Option<PathBuf>,
+        outbound: mpsc::UnboundedSender<Value>,
+        online: bool,
+    ) -> Bridge {
+        let scope = if online { BridgeScope::GuestOnline } else { BridgeScope::GuestOffline };
+        Self::open_scoped(session_path, outbound, scope)
+    }
+
+    pub fn is_guest(&self) -> bool {
+        matches!(self.scope, BridgeScope::GuestOffline | BridgeScope::GuestOnline)
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.scope != BridgeScope::Standard
+    }
+
+    pub fn network_bytes(&self) -> u64 {
+        self.client.network_bytes()
+    }
+
+    pub fn open_scoped(
+        session_path: Option<PathBuf>,
+        outbound: mpsc::UnboundedSender<Value>,
+        scope: BridgeScope,
+    ) -> Bridge {
         let session = match session_path {
             Some(p) => {
                 if let Some(parent) = p.parent() {
@@ -107,10 +150,12 @@ impl Bridge {
             }
             None => SessionStore::open(),
         };
-        let client = NeteaseClient::new();
-        let cookie = session.get().cookie;
-        if !cookie.trim().is_empty() {
-            client.set_cookie(&cookie);
+        let client = Arc::new(NeteaseClient::with_metering(scope == BridgeScope::MiniCellular));
+        if !matches!(scope, BridgeScope::GuestOffline | BridgeScope::GuestOnline) {
+            let cookie = session.get().cookie;
+            if !cookie.trim().is_empty() {
+                client.set_cookie(&cookie);
+            }
         }
         let resolver = Arc::new(Resolver::new());
 
@@ -132,6 +177,7 @@ impl Bridge {
                 None
             }
         };
+        let custom_sources = Arc::new(CustomSourcesStore::open(&session_dir.join("custom-sources.json")));
         Bridge {
             session,
             client,
@@ -142,6 +188,8 @@ impl Bridge {
             identity: parking_lot::Mutex::new(()),
             session_generation: std::sync::atomic::AtomicU64::new(0),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scope,
+            custom_sources,
         }
     }
 }
@@ -171,8 +219,12 @@ pub fn shutting_down_response(id: u64) -> Value {
 }
 
 fn parse_song(v: &Value) -> Result<Song, BridgeError> {
-    alger_core::netease::models::Song::from_value(v)
-        .ok_or_else(|| BridgeError::new("Decode", "歌曲对象无效（缺少 id / name）"))
+    let mut song = Song::from_value(v)
+        .ok_or_else(|| BridgeError::new("Decode", "歌曲对象无效（缺少 id / name）"))?;
+    if let Some(duration) = v.get("durationMs").and_then(Value::as_i64).filter(|ms| *ms > 0) {
+        song.duration_ms = duration;
+    }
+    Ok(song)
 }
 
 fn parse_ctx(song: &Song) -> SourceContext {
@@ -191,6 +243,27 @@ fn parse_ctx(song: &Song) -> SourceContext {
 
 /// 协议方法分发（stdio 进程与 iOS FFI **共用同一实现**）。
 pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
+    if b.scope == BridgeScope::GuestOffline
+        && !matches!(
+            method,
+            "app.hello" | "session.snapshot" | "session.updateSettings" | "dl.list" | "dl.clear"
+        )
+    {
+        return Err(BridgeError::new("WiFiRequired", "连接 Wi-Fi 后可继续"));
+    }
+    if b.scope == BridgeScope::MiniCellular
+        && !matches!(method,
+            "app.hello" | "dl.list" | "net.search" | "mini.preview" |
+            "net.artistTopSongs" | "net.searchArtists" | "net.songDetails"
+        )
+    {
+        return Err(BridgeError::new("WiFiRequired", "此功能仅在 Wi-Fi 下可用"));
+    }
+    if b.is_guest()
+        && matches!(method, "session.verifyCookie" | "session.setCookie" | "session.logout")
+    {
+        return Err(BridgeError::new("Business", "访客模式无需登录"));
+    }
     match method {
         // ---------- 测试钩子（仅 ALGER_BRIDGE_TEST_HOOKS=1 时启用） ----------
         "test.slow" if std::env::var_os("ALGER_BRIDGE_TEST_HOOKS").is_some() => {
@@ -255,7 +328,7 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             Ok(json!({
                 "loggedIn": b.client.is_logged_in(),
                 "hasCookie": b.client.has_cookie(),
-                "account": data.account,
+                "account": if b.is_guest() { None } else { data.account },
                 "quality": data.quality,
                 "sources": data.sources,
                 "downloadDir": b.session.download_dir(),
@@ -456,6 +529,9 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
                 .and_then(|i| i.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
                 .unwrap_or_default();
+            if b.scope == BridgeScope::MiniCellular && ids.len() != 1 {
+                return Err(BridgeError::new("Decode", "蜂窝网络只可查询一首曲目"));
+            }
             let songs = b
                 .client
                 .song_details(&ids)
@@ -475,7 +551,8 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             if keywords.is_empty() {
                 return Err(BridgeError::new("Business", "请输入搜索关键词"));
             }
-            let limit = p.get("limit").and_then(|l| l.as_u64()).unwrap_or(50) as u32;
+            let limit = p.get("limit").and_then(|l| l.as_u64()).unwrap_or(50);
+            let limit = if b.scope == BridgeScope::MiniCellular { limit.min(15) } else { limit } as u32;
             let offset = p.get("offset").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
             let (songs, total) = b
                 .client
@@ -597,6 +674,38 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
                 .map_err(BridgeError::from)?;
             Ok(json!({ "works": list }))
         }
+        "net.artistFollow" if b.scope == BridgeScope::MiniWiFi => {
+            use std::sync::atomic::Ordering::SeqCst;
+            let artist = p["id"].as_i64().filter(|id| *id > 0)
+                .ok_or_else(|| BridgeError::new("Decode", "缺少艺人 id"))?;
+            let followed = p["followed"].as_bool()
+                .ok_or_else(|| BridgeError::new("Decode", "缺少关注状态"))?;
+            let user = p["userId"].as_i64().filter(|id| *id > 0)
+                .ok_or_else(|| BridgeError::new("NeedLogin", "请先登录网易云音乐"))?;
+            let (client, generation) = {
+                let _identity = b.identity.lock();
+                let session = b.session.get();
+                if session.account.as_ref().map(|account| account.user_id) != Some(user)
+                    || session.cookie.is_empty()
+                {
+                    return Err(BridgeError::new("NeedLogin", "网易云账号已更改，请刷新"));
+                }
+                let client = NeteaseClient::new();
+                client.set_cookie(&session.cookie);
+                (client, b.session_generation.load(SeqCst))
+            };
+            client.set_artist_follow(artist, followed).await.map_err(BridgeError::from)?;
+            if b.session_generation.load(SeqCst) != generation {
+                return Err(BridgeError::new("NeedLogin", "网易云账号已更改，请刷新"));
+            }
+            Ok(json!({ "followed": followed }))
+        }
+        "net.searchArtists" if matches!(b.scope, BridgeScope::MiniWiFi | BridgeScope::MiniCellular) => {
+            let query = p["keywords"].as_str().map(str::trim).filter(|text| !text.is_empty())
+                .ok_or_else(|| BridgeError::new("Decode", "缺少艺人名称"))?;
+            let artists = b.client.search_artists(query).await.map_err(BridgeError::from)?;
+            Ok(json!({ "artists": artists }))
+        }
         "net.artistTopSongs" => {
             let id = p
                 .get("id")
@@ -652,10 +761,27 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             }))
         }
 
+        "net.dailySongs" => {
+            let songs = b.client.daily_songs().await.map_err(BridgeError::from)?;
+            Ok(json!({ "songs": songs }))
+        }
+        "mini.preview" if b.scope == BridgeScope::MiniCellular => {
+            let id = p.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
+                .ok_or_else(|| BridgeError::new("Decode", "缺少曲目编号"))?;
+            let audio = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                b.client.song_url(id, "standard"),
+            ).await.map_err(|_| BridgeError::new("PreviewUnavailable", "标准音质试听请求超时"))?
+                .map_err(BridgeError::from)?;
+            let url = audio.url.filter(|_| audio.br > 0 && audio.br <= 160_000)
+                .ok_or_else(|| BridgeError::new("PreviewUnavailable", "没有可用的标准音质试听"))?;
+            Ok(json!({ "url": url }))
+        }
+
         // ---------- 音源与播放地址 ----------
         "src.resolve" => {
             let song = parse_song(p.get("song").unwrap_or(p))?;
-            resolve_for(b, &song).await
+            resolve_dispatch(b, &song, p, ResolvePurpose::Playback).await
         }
         "src.probeSource" => {
             let kind = p.get("kind").and_then(|k| k.as_str()).unwrap_or("");
@@ -671,6 +797,82 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             Ok(serde_json::to_value(audio).unwrap_or(Value::Null))
         }
 
+        "src.customSources.list" => {
+            let store = &b.custom_sources;
+            let config = store.get();
+            Ok(json!({
+                "version": config.version,
+                "updatedAt": config.updated_at,
+                "sources": config.sources.iter().map(|s| s.sanitized()).collect::<Vec<_>>(),
+                "loadIssue": store.load_issue(),
+                "rollbackAvailable": store.rollback_available(),
+            }))
+        }
+        "src.customSources.add" => {
+            let entry = parse_custom_source(p)?;
+            let store = &b.custom_sources;
+            let mut config = store.get();
+            if config.sources.iter().any(|s| s.id == entry.id) {
+                return Err(BridgeError::new("Business", format!("音源 `{}` 已存在", entry.id)));
+            }
+            config.sources.push(entry.clone());
+            store
+                .set(config)
+                .map_err(|e| BridgeError::new("Business", e))?;
+            Ok(json!({ "added": true, "source": entry.sanitized() }))
+        }
+        "src.customSources.update" => {
+            // 整条目替换（按 id）；请求头值如需保留须原样回传（UI 用
+            // `setEnabled` 做启停，避免回传敏感头）。
+            let entry = parse_custom_source(p)?;
+            let store = &b.custom_sources;
+            let mut config = store.get();
+            let Some(slot) = config.sources.iter_mut().find(|s| s.id == entry.id) else {
+                return Err(BridgeError::new("NotFound", format!("音源 `{}` 不存在", entry.id)));
+            };
+            *slot = entry.clone();
+            store
+                .set(config)
+                .map_err(|e| BridgeError::new("Business", e))?;
+            Ok(json!({ "updated": true, "source": entry.sanitized() }))
+        }
+        "src.customSources.setEnabled" => {
+            let id = p
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let store = &b.custom_sources;
+            let mut config = store.get();
+            let Some(slot) = config.sources.iter_mut().find(|s| s.id == id) else {
+                return Err(BridgeError::new("NotFound", format!("音源 `{}` 不存在", id)));
+            };
+            slot.enabled = enabled;
+            store
+                .set(config)
+                .map_err(|e| BridgeError::new("Business", e))?;
+            Ok(json!({ "id": id, "enabled": enabled }))
+        }
+        "src.customSources.remove" => {
+            let id = p
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let store = &b.custom_sources;
+            let mut config = store.get();
+            if !config.sources.iter().any(|s| s.id == id) {
+                return Err(BridgeError::new("NotFound", format!("音源 `{}` 不存在", id)));
+            }
+            config.sources.retain(|s| s.id != id);
+            store
+                .set(config)
+                .map_err(|e| BridgeError::new("Business", e))?;
+            Ok(json!({ "removed": true, "id": id }))
+        }
         // ---------- 下载 ----------
         "dl.enqueue" => {
             let dlq = b
@@ -685,16 +887,7 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
                 .unwrap_or_else(|| PathBuf::from(b.session.download_dir()))
                 .to_string_lossy()
                 .to_string();
-            let resolved = resolve_for(b, &song).await?;
-            let url = resolved
-                .get("url")
-                .and_then(|u| u.as_str())
-                .ok_or_else(|| BridgeError::new("Business", "未能解析到可下载地址"))?
-                .to_string();
-            let source = resolved
-                .get("source")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
+            let resolved = resolve_dispatch(b, &song, p, ResolvePurpose::Download).await?;
             let note = resolved
                 .get("note")
                 .and_then(|n| n.as_str())
@@ -712,18 +905,7 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
                         .collect()
                 })
                 .unwrap_or_default();
-            dlq.enqueue(
-                song.id,
-                &song.name,
-                &song.artist_text(),
-                &song.album.name,
-                song.duration_ms,
-                &url,
-                Path::new(dir_override.as_deref().unwrap_or(&dir)),
-                source,
-                targets,
-            )
-            .map_err(|e| BridgeError::new("IO", e))?;
+            enqueue_resolved(b, dlq, &song, Path::new(dir_override.as_deref().unwrap_or(&dir)), targets, &resolved)?;
             Ok(json!({ "queued": true, "note": note }))
         }
         "dl.list" => {
@@ -762,7 +944,7 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             }
             // 本地无法确认 → 才解析新地址并重新下载
             // 重建 Song 以重新解析地址
-            let song = Song {
+            let mut song = Song {
                 id: task.id,
                 name: task.name.clone(),
                 artists: task
@@ -782,29 +964,13 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
                 fee: 0,
                 copyright: 0,
             };
-            let resolved = resolve_for(b, &song).await?;
-            let url = resolved
-                .get("url")
-                .and_then(|u| u.as_str())
-                .ok_or_else(|| BridgeError::new("Business", "未能解析到可下载地址"))?
-                .to_string();
-            let source = resolved
-                .get("source")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            // 重试必须带上原任务的目标歌单（审查 P0-4）
-            dlq.enqueue(
-                song.id,
-                &song.name,
-                &song.artist_text(),
-                &song.album.name,
-                song.duration_ms,
-                &url,
-                Path::new(&b.session.download_dir()),
-                source,
-                task.targets.clone(),
-            )
-            .map_err(|e| BridgeError::new("IO", e))?;
+            if b.scope == BridgeScope::MiniWiFi && song.duration_ms <= 0 {
+                if let Ok(mut details) = b.client.song_details(&[song.id]).await {
+                    if let Some(detail) = details.pop() { song = detail; }
+                }
+            }
+            let resolved = resolve_dispatch(b, &song, p, ResolvePurpose::Download).await?;
+            enqueue_resolved(b, dlq, &song, Path::new(&b.session.download_dir()), task.targets, &resolved)?;
             Ok(json!({ "queued": true, "recovered": false }))
         }
         "dl.clear" => {
@@ -1130,5 +1296,312 @@ async fn resolve_for(b: &Bridge, song: &Song) -> Res {
                 ),
             ))
         }
+    }
+}
+
+/// 从协议参数解析动态音源条目（camelCase 或 snake_case 均可）。
+fn parse_custom_source(p: &Value) -> Result<CustomSourceEntry, BridgeError> {
+    let entry: CustomSourceEntry = serde_json::from_value(p.clone())
+        .map_err(|e| BridgeError::new("Decode", format!("音源配置无效：{}", e)))?;
+    let v = serde_json::to_value(&entry).unwrap_or(Value::Null);
+    custom_source::validate_config(&json!({
+        "version": custom_source::MANIFEST_VERSION,
+        "sources": [v],
+    }))
+    .map_err(|e| BridgeError::new("Business", e))?;
+    Ok(entry)
+}
+
+fn enqueue_resolved(
+    b: &Bridge, queue: &Arc<DlQueue>, song: &Song, dir: &Path, targets: Vec<String>,
+    resolved: &Value,
+) -> Result<(), BridgeError> {
+    fn candidate(value: &Value) -> Option<DownloadCandidate> {
+        Some(DownloadCandidate {
+            url: value.get("url")?.as_str()?.to_owned(),
+            source: value.get("source").and_then(Value::as_str).map(str::to_owned),
+        })
+    }
+    let primary = candidate(resolved)
+        .ok_or_else(|| BridgeError::new("Business", "未能解析到可下载地址"))?;
+    let mini = b.scope == BridgeScope::MiniWiFi;
+    let mut seen = std::collections::HashSet::from([primary.url.clone()]);
+    let mut candidates = vec![primary];
+    if mini {
+        candidates.extend(resolved["candidates"].as_array().into_iter().flatten()
+            .filter_map(candidate).filter(|entry| seen.insert(entry.url.clone())).take(4));
+    }
+    queue.enqueue_candidates(
+        song.id, &song.name, &song.artist_text(), &song.album.name, song.duration_ms, dir,
+        targets, candidates, mini,
+    ).map_err(|error| BridgeError::new("IO", error))?;
+    Ok(())
+}
+
+/// 按参数选择解析路径：`bestAvailable: true` → 最佳候选（并行择优）；
+/// 缺省 → 旧行为（`resolve_for`）。`dl.*` 传 `ResolvePurpose::Download`。
+async fn resolve_dispatch(b: &Bridge, song: &Song, p: &Value, purpose: ResolvePurpose) -> Res {
+    let best = p
+        .get("bestAvailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !best {
+        return resolve_for(b, song).await;
+    }
+    let exclude: Vec<String> = p
+        .get("excludeSources")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    resolve_best(b, song, &exclude, purpose).await
+}
+
+/// 单个候选源的超时（解析 / 探测分列，均为有限延时）。
+const BEST_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const BEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+/// 官方阶梯整体超时（多档回退仍在有限延时内）。
+const BEST_OFFICIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// 最佳候选解析（`bestAvailable: true`）：
+///
+/// - **官方**：会话档位优先的 bounded 阶梯（`best::official_ladder`，必含
+///   lossless / hires 与低档；`free_trial` 试听与坏链降级继续）；
+/// - **内置第三方**（会话启用的音源，可被 `excludeSources` 排除）与
+///   **动态音源**（启用且声明 resolve 能力）**并行**解析；
+/// - 每个候选都经 `probe_best` **实测**（码率 / 大小 / 封装魔数）：
+///   坏链、超时只记录原因，绝不阻断其它候选；试听片段（估算时长明显
+///   短于曲目）丢弃；质量分级只看实测（声称 bitrate 不作数，第三方大
+///   数字声称不得冒充无损）；
+/// - 择优按用途分流：播放候选限 iPhone 官方规格格式（含 FLAC），下载
+///   候选可保存即可；
+/// - `excludeSources` 的稳定 id：`netease` / 内置音源名（`pyncmd`…）/
+///   动态音源 id——播放失败后由上层原样回传以排除坏源重试。
+async fn resolve_best(b: &Bridge, song: &Song, exclude: &[String], purpose: ResolvePurpose) -> Res {
+    let ctx = parse_ctx(song);
+    let session = b.session.get();
+    let quality = if b.scope == BridgeScope::MiniWiFi && purpose == ResolvePurpose::Download {
+        "hires".to_owned()
+    } else {
+        session.quality.clone()
+    };
+    let candidate_purpose = if b.scope == BridgeScope::MiniWiFi { ResolvePurpose::Playback } else { purpose };
+    let kinds: Vec<SourceKind> = if b.scope == BridgeScope::MiniWiFi {
+        SourceKind::all()
+    } else {
+        session.sources.iter().filter_map(|s| SourceKind::parse(s)).collect()
+    };
+    let customs: Vec<CustomSourceEntry> = b
+        .custom_sources
+        .get()
+        .sources
+        .into_iter()
+        .filter(|s| s.allows_playback())
+        .filter(|s| purpose != ResolvePurpose::Download || s.allows_download())
+        .collect();
+
+    let mut reasons: Vec<String> = Vec::new();
+    let mut set: tokio::task::JoinSet<Result<Option<Candidate>, String>> =
+        tokio::task::JoinSet::new();
+
+    // 1) 官方 bounded 阶梯（`excludeSources` 含 `netease` 时整体跳过）。
+    if !exclude.iter().any(|e| e == "netease") {
+        let client = Arc::clone(&b.client);
+        let resolver = Arc::clone(&b.resolver);
+        let levels = best::official_ladder(&quality);
+        let id = song.id;
+        let ctx = ctx.clone();
+        set.spawn(async move {
+            let out = tokio::time::timeout(BEST_OFFICIAL_TIMEOUT, async {
+                for level in &levels {
+                    match client.song_url(id, level).await {
+                        Ok(official) => {
+                            if official.free_trial {
+                                continue; // 试听片段：降级下一档
+                            }
+                            let Some(url) = official.url.clone() else { continue };
+                            match tokio::time::timeout(
+                                BEST_PROBE_TIMEOUT,
+                                resolver.probe_best(&url),
+                            )
+                            .await
+                            {
+                                Ok(Ok((url, br, size, ext))) => {
+                                    let candidate = Candidate {
+                                        url,
+                                        br: if br > 0 { br } else { official.br },
+                                        size: if size > 0 { size } else { official.size },
+                                        format: ext,
+                                        source: "netease".to_string(),
+                                        source_label: "网易云官方".to_string(),
+                                        third_party: false,
+                                    };
+                                    if best::purpose_accepted(&candidate, candidate_purpose)
+                                        && best::is_full_recording(&candidate, &ctx)
+                                    {
+                                        return Some(candidate);
+                                    }
+                                }
+                                Ok(Err(_)) => continue,     // 坏链：降级下一档
+                                Err(_) => continue,          // 探测超时：降级
+                            }
+                        }
+                        Err(_) => continue, // 该档请求失败：继续回退
+                    }
+                }
+                None
+            })
+            .await;
+            match out {
+                Ok(Some(c)) => Ok(Some(c)),
+                Ok(None) => Err("网易云官方：各档位均未返回可用完整地址".to_string()),
+                Err(_) => Err("网易云官方：阶梯请求超时".to_string()),
+            }
+        });
+    }
+
+    // 2) 内置第三方（会话启用 − exclude），各自独立限时。
+    for kind in kinds {
+        if exclude.iter().any(|e| e == kind.as_str()) {
+            continue;
+        }
+        let resolver = Arc::clone(&b.resolver);
+        let ctx = ctx.clone();
+        set.spawn(async move {
+            let label = kind.label().to_string();
+            let resolved =
+                tokio::time::timeout(BEST_SOURCE_TIMEOUT, resolver.resolve_one(kind, &ctx)).await;
+            let audio = match resolved {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => return Err(format!("{}：{}", label, e)),
+                Err(_) => return Err(format!("{}：解析超时", label)),
+            };
+            probe_candidate(&resolver, audio.url, audio.size, kind.as_str(), &label, true).await
+        });
+    }
+
+    // 3) 动态音源（启用 − exclude），与内置源并行。
+    for entry in customs {
+        if exclude.iter().any(|e| e == &entry.id) {
+            continue;
+        }
+        let resolver = Arc::clone(&b.resolver);
+        let ctx = ctx.clone();
+        let quality = quality.clone();
+        set.spawn(async move {
+            let label = if entry.name.trim().is_empty() {
+                entry.id.clone()
+            } else {
+                entry.name.clone()
+            };
+            let resolved = tokio::time::timeout(
+                BEST_SOURCE_TIMEOUT,
+                custom_source::resolve_with_source(resolver.http(), &entry, &ctx, &quality),
+            )
+            .await;
+            let audio = match resolved {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => return Err(format!("{}：{}", label, e)),
+                Err(_) => return Err(format!("{}：解析超时", label)),
+            };
+            // 第三方声称码率一律不采信；实测 br=0 就按未知分级。
+            probe_candidate(&resolver, audio.url, 0, &entry.id, &label, true).await
+        });
+    }
+
+    // 收集：全部候选源都有限时，汇合即有限延时窗口。
+    let mut candidates: Vec<Candidate> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(Some(c))) => candidates.push(c),
+            Ok(Ok(None)) => {}
+            Ok(Err(reason)) => reasons.push(reason),
+            Err(_) => reasons.push("音源任务异常".to_string()),
+        }
+    }
+
+    // 4) 择优（用途过滤 + 完整录音过滤 + 实测分级）。
+    let mut ranked = best::rank_candidates(candidates, &ctx, candidate_purpose);
+    let mut seen_urls = std::collections::HashSet::new();
+    ranked.retain(|candidate| seen_urls.insert(candidate.url.clone()));
+    let Some(picked) = ranked.first() else {
+        let detail = if reasons.is_empty() {
+            String::new()
+        } else {
+            format!("。{}", reasons.join("；"))
+        };
+        return Err(BridgeError::new(
+            "Business",
+            format!("所有候选均不可用（无通过验证的完整录音）{}", detail),
+        ));
+    };
+    let note = format!(
+        "最佳可用：{} 个通过验证的候选，已选 {}（{}）",
+        ranked.len(),
+        picked.source_label,
+        if picked.format.is_empty() {
+            "格式未知".to_string()
+        } else {
+            format!("{} / {}kbps", picked.format, picked.br / 1000)
+        }
+    );
+    Ok(json!({
+        "url": picked.url,
+        "br": picked.br,
+        "size": picked.size,
+        "format": picked.format,
+        "source": picked.source,
+        "sourceLabel": picked.source_label,
+        "thirdParty": picked.third_party,
+        "note": note,
+        "candidates": ranked,
+    }))
+}
+
+/// 探测候选地址并组装 Candidate（坏链 / 超时返回 Err，不抛出）。
+async fn probe_candidate(
+    resolver: &Resolver,
+    url: String,
+    fallback_size: i64,
+    source: &str,
+    label: &str,
+    third_party: bool,
+) -> Result<Option<Candidate>, String> {
+    match tokio::time::timeout(BEST_PROBE_TIMEOUT, resolver.probe_best(&url)).await {
+        Ok(Ok((url, br, size, ext))) => Ok(Some(Candidate {
+            url,
+            br,
+            size: if size > 0 { size } else { fallback_size },
+            format: ext,
+            source: source.to_string(),
+            source_label: label.to_string(),
+            third_party,
+        })),
+        Ok(Err(e)) => Err(format!("{} 地址不可用：{}", label, e)),
+        Err(_) => Err(format!("{} 地址探测超时", label)),
+    }
+}
+
+
+#[cfg(test)]
+mod song_payload_tests {
+    use super::*;
+
+    #[test]
+    fn swift_duration_rejects_the_kuwo_placeholder() {
+        let song = parse_song(&json!({ "id": 28815250, "name": "平凡之路", "durationMs": 302_119 })).unwrap();
+        assert_eq!(song.duration_ms, 302_119);
+        let candidate = Candidate {
+            url: "https://example.test/placeholder.mp3".into(), br: 64_000, size: 16_009,
+            format: "mp3".into(), source: "kuwo".into(), source_label: "酷我".into(), third_party: true,
+        };
+        assert!(best::pick_best(vec![candidate], &parse_ctx(&song), ResolvePurpose::Playback).is_none());
+        let raw = parse_song(&json!({ "id": 1, "name": "test", "dt": 123_000 })).unwrap();
+        assert_eq!(raw.duration_ms, 123_000);
     }
 }

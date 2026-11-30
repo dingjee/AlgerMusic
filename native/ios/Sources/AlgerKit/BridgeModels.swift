@@ -63,6 +63,7 @@ public struct SessionSnapshot: Equatable {
     public var hasCookie: Bool
     public var account: AccountInfo?
     public var quality: String
+    public var sources: [String]
     public var downloadDirectory: String
     public var loadIssue: String?
 
@@ -73,6 +74,7 @@ public struct SessionSnapshot: Equatable {
             hasCookie: JSONValue.bool(dict["hasCookie"]) ?? false,
             account: AccountInfo.parse(dict["account"]),
             quality: JSONValue.string(dict["quality"]) ?? "",
+            sources: JSONValue.stringArray(dict["sources"]),
             downloadDirectory: JSONValue.string(dict["downloadDirectory"]) ?? "",
             loadIssue: JSONValue.string(dict["loadIssue"])
         )
@@ -196,6 +198,9 @@ public struct DownloadTask: Identifiable, Equatable {
     public var status: String
     public var error: String?
 
+    public var updatedAt: Double
+    public var durationMs: Int64
+
     public var isDone: Bool { status == "done" }
     public var isFailed: Bool { status == "failed" }
     public var isActive: Bool { status == "queued" || status == "running" }
@@ -216,7 +221,9 @@ public struct DownloadTask: Identifiable, Equatable {
             path: JSONValue.string(dict["path"]) ?? "",
             percent: JSONValue.int(dict["percent"]) ?? 0,
             status: JSONValue.string(dict["status"]) ?? "queued",
-            error: JSONValue.string(dict["error"])
+            error: JSONValue.string(dict["error"]),
+            updatedAt: normalizedTimestamp(Double(JSONValue.int64(dict["updatedAt"]) ?? 0)),
+            durationMs: JSONValue.int64(dict["durationMs"]) ?? 0
         )
     }
 }

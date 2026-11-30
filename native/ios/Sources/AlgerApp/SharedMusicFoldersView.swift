@@ -9,7 +9,7 @@ struct SharedMusicFoldersView: View {
 
     @AppStorage("sharedMusicFolderBookmarks") private var storedFolders = Data()
     @State private var showingPicker = false
-    @State private var issue: String?
+    @EnvironmentObject private var toasts: ToastCenter
 
     private var folders: [SharedMusicFolder] {
         (try? JSONDecoder().decode([SharedMusicFolder].self, from: storedFolders)) ?? []
@@ -21,7 +21,7 @@ struct SharedMusicFoldersView: View {
                 Button {
                     showingPicker = true
                 } label: {
-                    Label(text("Add Music Folder", "添加音乐文件夹"), systemImage: "folder.badge.plus")
+                    Label(text("Add Music Folder", "添加共享文件夹"), systemImage: "folder.badge.plus")
                         .frame(minHeight: 44)
                 }
                 ForEach(folders) { folder in
@@ -44,7 +44,7 @@ struct SharedMusicFoldersView: View {
                           "在「文件」里选择一个文件夹，例如 VLC。歌曲在原位置播放，取消关联会保留原文件。"))
             }
         }
-        .navigationTitle(text("Music Folders", "音乐文件夹"))
+        .navigationTitle(text("Music Folders", "共享文件夹"))
         .sheet(isPresented: $showingPicker) {
             SharedMusicFolderPicker { result in
                 showingPicker = false
@@ -57,23 +57,16 @@ struct SharedMusicFoldersView: View {
                     } else {
                         save(folders + [folder])
                     }
-                case .failure(let error): issue = error.localizedDescription
+                case .failure(let error): toasts.show(error, needsAttention: true)
                 case .none: break
                 }
             }
-        }
-        .alert(text("Couldn’t Open Folder", "无法打开文件夹"), isPresented: Binding(
-            get: { issue != nil }, set: { if !$0 { issue = nil } }
-        )) {
-            Button(text("OK", "好"), role: .cancel) { issue = nil }
-        } message: {
-            Text(issue ?? "")
         }
     }
 
     private func save(_ folders: [SharedMusicFolder]) {
         do { storedFolders = try JSONEncoder().encode(folders) }
-        catch { issue = error.localizedDescription }
+        catch { toasts.show(error, needsAttention: true) }
     }
 
     private func text(_ english: String, _ chinese: String) -> String {
@@ -88,9 +81,9 @@ private struct SharedMusicFolderDetail: View {
     let update: (SharedMusicFolder) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var model: AppModel
     @State private var snapshot: SharedMusicSnapshot?
-    @State private var scanIssue: String?
-    @State private var actionIssue: String?
+    @EnvironmentObject private var toasts: ToastCenter
     @State private var isWorking = false
     @State private var fileToRename: SharedMusicFile?
     @State private var fileToMove: SharedMusicFile?
@@ -99,9 +92,6 @@ private struct SharedMusicFolderDetail: View {
 
     var body: some View {
         List {
-            if let scanIssue {
-                Text(scanIssue).foregroundStyle(.secondary)
-            }
             if isWorking && snapshot == nil {
                 ProgressView()
             } else if let snapshot, snapshot.files.isEmpty {
@@ -127,6 +117,13 @@ private struct SharedMusicFolderDetail: View {
                         }
                         .buttonStyle(.plain)
                         Menu {
+                            if model.canUseNetwork {
+                                Button {
+                                    model.artistSelection = ArtistSelection(songID: 0, artists: [], sharedFile: file)
+                                } label: {
+                                    Label("查看艺人", systemImage: "person.crop.circle")
+                                }
+                            }
                             Button {
                                 newName = file.title
                                 fileToRename = file
@@ -176,11 +173,6 @@ private struct SharedMusicFolderDetail: View {
             Text(text("\(file.filename) will be deleted from Files and will disappear in other apps that use it.",
                       "「\(file.filename)」会从「文件」中删除，使用这份文件的其他 App 也会失去它。"))
         }
-        .alert(text("Couldn’t Change File", "无法更改文件"), isPresented: showing($actionIssue)) {
-            Button(text("OK", "好"), role: .cancel) {}
-        } message: {
-            Text(actionIssue ?? "")
-        }
         .sheet(item: $fileToMove) { file in
             NavigationStack {
                 List((snapshot?.directories ?? []).filter { $0 != file.directory }, id: \.self) { directory in
@@ -218,14 +210,13 @@ private struct SharedMusicFolderDetail: View {
             }
             try Task.checkCancellation()
             snapshot = refreshed
-            scanIssue = nil
             if refreshed.folder != source { update(refreshed.folder) }
         } catch is CancellationError {
             // A foreground refresh will restart a scan cancelled in the background.
         } catch {
             snapshot = nil
-            scanIssue = text("Check access in Files, then add this folder again if needed. \(error.localizedDescription)",
-                             "请检查「文件」访问权限，必要时重新添加这个文件夹。\(error.localizedDescription)")
+            toasts.show(text("Check the folder permissions in Files.", "请检查「文件」中的文件夹权限。"),
+                        level: .warning, needsAttention: true)
         }
     }
 
@@ -235,7 +226,7 @@ private struct SharedMusicFolderDetail: View {
         Task {
             defer { isWorking = false }
             do { try await Task.detached(priority: .userInitiated, operation: perform).value }
-            catch { actionIssue = error.localizedDescription }
+            catch { toasts.show(error, needsAttention: true) }
             await scan()
         }
     }

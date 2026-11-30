@@ -1,9 +1,11 @@
+import Combine
 import Foundation
 
 /// 下载中心：桥接 `dl.*` + `ev:"dl"` 事件。
 ///
 /// - 事件驱动刷新（进度 / 状态变化）；
 /// - 任务列表供「下载」页展示；完成后可直接播放本地文件。
+@MainActor
 public final class DownloadStore: ObservableObject {
     @Published public private(set) var tasks: [DownloadTask] = []
     @Published public private(set) var isLoading = false
@@ -40,9 +42,9 @@ public final class DownloadStore: ObservableObject {
     }
 
     /// 入队下载（成功后刷新列表）。
-    public func enqueue(song: RemoteSong, directory: String?) async -> Bool {
+    public func enqueue(song: RemoteSong, directory: String?, excluding sources: [String] = []) async -> Bool {
         do {
-            try await service.enqueueDownload(song: song, directory: directory)
+            try await service.enqueueDownload(song: song, directory: directory, excluding: sources)
             lastError = nil
             await refresh()
             return true
@@ -52,19 +54,9 @@ public final class DownloadStore: ObservableObject {
         }
     }
 
-    public func retry(id: Int64) async {
+    public func retry(id: Int64, excluding sources: [String] = []) async {
         do {
-            try await service.retryDownload(id: id)
-            lastError = nil
-        } catch {
-            lastError = Self.describe(error)
-        }
-        await refresh()
-    }
-
-    public func clearAll() async {
-        do {
-            try await service.clearDownloads()
+            try await service.retryDownload(id: id, excluding: sources)
             lastError = nil
         } catch {
             lastError = Self.describe(error)
@@ -76,7 +68,14 @@ public final class DownloadStore: ObservableObject {
     public func localURL(for task: DownloadTask) -> URL? {
         guard task.isDone, !task.path.isEmpty else { return nil }
         let url = URL(fileURLWithPath: task.path)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        guard let documentsIndex = url.pathComponents.lastIndex(of: "Documents"),
+              let documents = try? ContainerPaths.downloadsDirectory().deletingLastPathComponent()
+        else { return nil }
+        let relative = url.pathComponents.dropFirst(documentsIndex + 1)
+        guard !relative.isEmpty, !relative.contains("..") else { return nil }
+        let current = relative.reduce(documents) { $0.appendingPathComponent($1) }
+        return FileManager.default.fileExists(atPath: current.path) ? current : nil
     }
 
     /// 错误转可读文案（界面直接显示）。

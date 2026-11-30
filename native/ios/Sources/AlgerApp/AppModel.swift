@@ -1,128 +1,501 @@
 import AlgerKit
+import Combine
 import Foundation
-import SwiftUI
+import Network
 
-/// 应用状态中枢（极简版）。
-///
-/// - **会话**：桥接 `session.snapshot` → 是否已登录；
-/// - **下载目录**：启动时写回容器路径（Rust 侧的 `dirs` 在 iOS 不可靠）；
-/// - **播放**：搜索结果点击 → 解析音源 → 播放。
 @MainActor
 final class AppModel: ObservableObject {
-    @Published private(set) var client: FFIClient?
-    @Published private(set) var service: BridgeService?
-    @Published private(set) var session: SessionSnapshot?
-    @Published private(set) var account: AccountInfo?
-    @Published private(set) var isReady = false
+    enum Tab: Hashable { case explore, play, downloads }
+    typealias NetworkMode = FFIClient.MiniNetwork
+
+    struct Source: Identifiable {
+        let id: String
+        let name: String
+    }
+
+    static let builtInSources = [
+        Source(id: "netease", name: "网易云官方"), Source(id: "pyncmd", name: "GD 音乐台（网易云）"),
+        Source(id: "gdmusic", name: "GD 音乐台"), Source(id: "kugou", name: "酷狗"),
+        Source(id: "kuwo", name: "酷我"), Source(id: "migu", name: "咪咕"),
+    ]
+
+    @Published var selectedTab: Tab = .play
+    @Published private(set) var hasWiFi = false
+    @Published private(set) var hasCellular = false
+    @Published private(set) var showsWiFiExplore = false
+    @Published private(set) var cellularEnabled = false
+    @Published private(set) var cellularBytes: UInt64 = 0
+    @Published private(set) var isStartingBridge = false
     @Published private(set) var fatalError: String?
+    @Published private(set) var downloads: DownloadStore?
+    @Published private(set) var session: SessionSnapshot? {
+        didSet {
+            if oldValue?.account?.userId != session?.account?.userId ||
+                oldValue?.loggedIn != session?.loggedIn {
+                followRequest = UUID()
+                followMutation = nil
+                followedArtists = nil
+                followError = nil
+            }
+        }
+    }
+    @Published private(set) var followedArtists: [RemoteArtist]?
+    @Published private(set) var followError: String?
+    @Published private(set) var artistFeedRevision = 0
+    @Published private(set) var followMutation: Int64?
+    @Published var artistSelection: ArtistSelection?
+    @Published private(set) var sourceFlags: [String: Bool] = [:]
+    @Published private(set) var playbackMedia: PlaybackMedia?
 
     let player = PlayerController()
-    @Published private(set) var downloads: DownloadStore?
+    let toasts = ToastCenter()
 
+    var mode: NetworkMode {
+        if hasWiFi { return .wifi }
+        return hasCellular && cellularEnabled ? .cellular : .offline
+    }
+
+    var canUseNetwork: Bool { mode != .offline && mode == bridgeMode && service != nil }
+    var canDownload: Bool { mode == .wifi && canUseNetwork }
+    var wifiService: BridgeService? { canDownload ? service : nil }
+
+    private let pathMonitor = NWPathMonitor()
+    private let networkQueue = DispatchQueue(label: "AlgerMusic.Network")
+    private var systemNowPlaying: SystemNowPlaying?
+    private let mediaCache = PlaybackMediaCache()
+    private var started = false
+    private var hasNetworkStatus = false
+    private var wifiPresentationUpdate: Task<Void, Never>?
+    private var client: FFIClient?
+    private var service: BridgeService?
+    private var bridgeMode: NetworkMode?
+    private var countedAPIBytes: UInt64 = 0
+    private var sessionPath: String?
     private var downloadsDirectory: URL?
-    private var playbackRequest = UUID()
+    private var sharedFolders: [SharedMusicFolder] = []
+    private var localScan: Task<Void, Never>?
+    private var mediaTask: Task<Void, Never>?
+    private var requestedLocalID: String?
+    private var networkGeneration = UUID()
+    private var followRequest = UUID()
 
-    /// 启动：建桥接 → 写设置 → 读会话 → 订阅下载事件。
-    func bootstrap() async {
+    struct ArtistAccount: Hashable {
+        let userID: Int64
+        let generation: UUID
+    }
+
+    var artistAccount: ArtistAccount? {
+        guard canDownload, session?.loggedIn == true, let userID = session?.account?.userId else { return nil }
+        return ArtistAccount(userID: userID, generation: networkGeneration)
+    }
+    private var downloadChanges: AnyCancellable?
+    private var trackChanges: AnyCancellable?
+    private var playbackErrors: AnyCancellable?
+    private var downloadErrors: AnyCancellable?
+    private var downloadFailures: AnyCancellable?
+
+    deinit {
+        pathMonitor.cancel()
+        wifiPresentationUpdate?.cancel()
+    }
+
+    func start(sharedFolderData: Data) {
+        guard !started else { return }
+        started = true
+        systemNowPlaying = SystemNowPlaying(
+            player: player, artwork: $playbackMedia.map { $0?.cover }.removeDuplicates().eraseToAnyPublisher()
+        )
+        let preferences = UserDefaults.standard
+        cellularBytes = UInt64(preferences.string(forKey: "miniCellularBytes") ?? "") ?? 0
+        sourceFlags = preferences.dictionary(forKey: "miniSourceFlags") as? [String: Bool] ?? [:]
+        player.setOrder(PlayerController.PlaybackOrder(rawValue: preferences.string(forKey: "miniPlaybackOrder") ?? "") ?? .sequential)
         do {
-            let sessionPath = try ContainerPaths.sessionFile().path
-            let downloadsDir = try ContainerPaths.downloadsDirectory()
-            downloadsDirectory = downloadsDir
-
-            let client = try FFIClient(sessionPath: sessionPath)
-            let service = BridgeService(client: client)
-            self.client = client
-            self.service = service
-
-            // 下载目录固定为容器目录（文件 App 可见）；音质用较高档。
-            try? await service.updateSettings(quality: "higher", downloadDirectory: downloadsDir.path)
-
-            let store = DownloadStore(service: service)
-            store.startObserving(client: client)
-            downloads = store
-            await store.refresh()
-
-            await refreshSession()
-            isReady = true
+            downloadsDirectory = try ContainerPaths.downloadsDirectory()
+            sessionPath = try ContainerPaths.sessionFile().path
         } catch {
-            fatalError = DownloadStore.describe(error)
-            isReady = true
+            fatalError = error.localizedDescription
+            toasts.show(error, needsAttention: true)
         }
-    }
-
-    /// 刷新会话状态（登录 / 注销后调用）。
-    func refreshSession() async {
-        guard let service else { return }
-        do {
-            let snapshot = try await service.sessionSnapshot()
-            session = snapshot
-            account = snapshot.account
-        } catch {
-            fatalError = DownloadStore.describe(error)
+        playbackErrors = player.$lastError.compactMap { $0 }.sink { [weak self] error in
+            self?.toasts.show(error, level: .error)
         }
-    }
-
-    /// 登录成功：提交 Cookie（桥接校验后落盘）→ 刷新会话。
-    func completeLogin(cookie: String) async -> Bool {
-        guard let service else { return false }
-        do {
-            _ = try await service.verifyCookie(cookie)
-            try await service.setCookie(cookie)
-            await refreshSession()
-            return true
-        } catch {
-            fatalError = DownloadStore.describe(error)
-            return false
+        trackChanges = player.$currentTrack.removeDuplicates().sink { [weak self] _ in
+            Task { @MainActor in self?.refreshPlaybackMedia() }
         }
+        updateSharedFolders(sharedFolderData)
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let connected = path.status == .satisfied
+            let wifi = connected && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular)
+            let cellular = connected && path.usesInterfaceType(.cellular)
+            DispatchQueue.main.async { self?.updatePath(wifi: wifi, cellular: cellular) }
+        }
+        pathMonitor.start(queue: networkQueue)
     }
 
-    func signOut() async {
-        guard let service else { return }
-        try? await service.logout()
-        await refreshSession()
+    private func updatePath(wifi: Bool, cellular: Bool) {
+        let initial = !hasNetworkStatus
+        let wifiChanged = wifi != hasWiFi
+        guard initial || wifiChanged || cellular != hasCellular else { return }
+        let previous = mode
+        hasNetworkStatus = true
+        hasWiFi = wifi
+        hasCellular = cellular
+        if wifi || !cellular { cellularEnabled = false }
+        if initial, wifi, selectedTab == .play { selectedTab = .explore }
+        if wifiChanged {
+            updateExplorePresentation(wifi: wifi)
+        }
+        if initial || previous != mode { networkChanged() }
     }
 
-    /// 解析音源并播放（搜索结果点击）。
-    func play(song: RemoteSong) async {
-        guard let service else { return }
-        let request = UUID()
-        playbackRequest = request
-        do {
-            let audio = try await service.resolve(song: song)
-            guard playbackRequest == request else { return }
-            guard let url = URL(string: audio.url) else {
-                player.reportError("音源地址无效")
-                return
+    private func updateExplorePresentation(wifi: Bool) {
+        wifiPresentationUpdate?.cancel()
+        wifiPresentationUpdate = nil
+        if wifi {
+            showsWiFiExplore = true
+        } else if showsWiFiExplore {
+            // Keep Explore stable during short interruptions. Transport permissions
+            // still follow the live path immediately.
+            wifiPresentationUpdate = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+                guard let self, !Task.isCancelled, !hasWiFi else { return }
+                showsWiFiExplore = false
             }
-            player.playResolved(url: url, song: song, sourceLabel: audio.sourceLabel)
-        } catch {
-            guard playbackRequest == request else { return }
-            player.reportError(DownloadStore.describe(error))
         }
+    }
+
+    func setCellularEnabled(_ enabled: Bool) {
+        guard hasCellular, !hasWiFi, cellularEnabled != enabled else { return }
+        cellularEnabled = enabled
+        networkChanged()
+    }
+
+    private func networkChanged() {
+        networkGeneration = UUID()
+        player.stopRemotePlayback()
+        session = nil
+        refreshPlaybackMedia()
+        configureBridge()
+    }
+
+    private func configureBridge() {
+        guard let sessionPath, !isStartingBridge else { return }
+        guard service == nil || mode != bridgeMode else { return }
+        let previousClient = client
+        let previousCount = countedAPIBytes
+        let wasMetered = bridgeMode == .cellular
+        client = nil
+        service = nil
+        bridgeMode = nil
+        countedAPIBytes = 0
+        isStartingBridge = true
+        Task { [weak self] in
+            guard let self else { return }
+            if let previousClient {
+                let finalCount = await Task.detached { previousClient.shutdown() }.value
+                if wasMetered, finalCount > previousCount { addTraffic(finalCount - previousCount) }
+            }
+            let newMode = mode
+            do {
+                let client = try FFIClient(sessionPath: sessionPath, miniNetwork: newMode)
+                let service = BridgeService(client: client)
+                let store = DownloadStore(service: service)
+                store.startObserving(client: client)
+                self.client = client
+                self.service = service
+                bridgeMode = newMode
+                downloads = store
+                downloadChanges = store.$tasks.map { $0.filter(\.isDone) }.removeDuplicates().sink { [weak self] _ in
+                    self?.refreshLocalQueue()
+                }
+                observeDownloadErrors(store)
+                fatalError = nil
+                isStartingBridge = false
+                if newMode == .wifi {
+                    try? await service.updateSettings(downloadDirectory: downloadsDirectory?.path)
+                    if self.client === client {
+                        await refreshSession()
+                        refreshPlaybackMedia()
+                    }
+                }
+                await store.refresh()
+            } catch {
+                fatalError = error.localizedDescription
+                toasts.show(error, needsAttention: true)
+                isStartingBridge = false
+            }
+        }
+    }
+
+    private func observeDownloadErrors(_ store: DownloadStore) {
+        downloadErrors = store.$lastError.compactMap { $0 }.sink { [weak self] error in
+            guard error != FFIClientError.closed.errorDescription else { return }
+            self?.toasts.show(error, level: .error)
+        }
+        downloadFailures = store.$tasks
+            .scan((active: Set<Int64>(), error: String?.none)) { previous, tasks in
+                let failed = tasks.first { $0.isFailed && previous.active.contains($0.id) }
+                return (Set(tasks.filter(\.isActive).map(\.id)), failed?.error)
+            }
+            .compactMap(\.error)
+            .sink { [weak self] error in self?.toasts.show(error, level: .error) }
+    }
+
+    func updateSharedFolders(_ data: Data) {
+        sharedFolders = (try? JSONDecoder().decode([SharedMusicFolder].self, from: data)) ?? []
+        refreshLocalQueue()
+    }
+
+    func refreshLocalQueue() {
+        localScan?.cancel()
+        let directory = downloadsDirectory?.deletingLastPathComponent()
+        let folders = sharedFolders
+        let scan = Task.detached(priority: .userInitiated) {
+            LocalMusicLibrary.scan(documentsDirectory: directory, sharedFolders: folders)
+        }
+        localScan = Task { [weak self] in
+            let snapshot = await withTaskCancellationHandler {
+                await scan.value
+            } onCancel: {
+                scan.cancel()
+            }
+            guard let self, !Task.isCancelled else { return }
+            let completed = downloads?.tasks.compactMap { task in
+                self.downloads?.localURL(for: task).map { ($0.standardizedFileURL.path, task) }
+            } ?? []
+            let byPath = Dictionary(completed, uniquingKeysWith: { first, _ in first })
+            let items: [PlayerController.QueueItem] = snapshot.owned.map { url in
+                let task = byPath[url.standardizedFileURL.path]
+                return .local(Self.localSong(filename: url.deletingPathExtension().lastPathComponent, task: task), url: url)
+            } + snapshot.shared.map(PlayerController.QueueItem.sharedFile)
+            player.prepareLocalQueue(items)
+            if let id = requestedLocalID, let index = items.firstIndex(where: { $0.localID == id }) {
+                requestedLocalID = nil
+                player.play(at: index)
+            }
+        }
+    }
+
+    func setPlaybackOrder(_ order: PlayerController.PlaybackOrder) {
+        player.setOrder(order)
+        UserDefaults.standard.set(order.rawValue, forKey: "miniPlaybackOrder")
     }
 
     func playShared(_ files: [SharedMusicFile], _ index: Int) {
-        playbackRequest = UUID()
-        player.playShared(files: files, startAt: index)
+        guard files.indices.contains(index) else { return }
+        playFromLocalQueue(id: files[index].id)
     }
 
-    /// 下载一首歌。
-    func download(song: RemoteSong) async -> Bool {
-        guard let downloads else { return false }
-        return await downloads.enqueue(song: song, directory: downloadsDirectory?.path)
-    }
-
-    /// 播放已下载文件。
     func playDownload(_ task: DownloadTask) {
-        guard let downloads, let url = downloads.localURL(for: task) else { return }
-        playbackRequest = UUID()
-        let song = RemoteSong(
-            id: task.id,
-            name: task.name,
-            artists: [RemoteArtist(id: 0, name: task.artist)],
-            album: RemoteAlbum(id: 0, name: "本地下载", picUrl: ""),
-            durationMs: 0
+        guard let url = downloads?.localURL(for: task) else { return }
+        playFromLocalQueue(id: url.standardizedFileURL.path)
+    }
+
+    private func playFromLocalQueue(id: String) {
+        if let index = player.queue.firstIndex(where: { $0.localID == id }) {
+            requestedLocalID = nil
+            player.play(at: index)
+        } else {
+            requestedLocalID = id
+            refreshLocalQueue()
+        }
+    }
+
+    func search(_ keywords: String) async throws -> (songs: [RemoteSong], total: Int)? {
+        guard canUseNetwork, let service, let client else { return nil }
+        let generation = networkGeneration
+        let metered = mode == .cellular
+        defer { if metered { accountTraffic(from: client) } }
+        do {
+            let result = try await service.searchSongs(keywords: keywords, limit: metered ? 15 : 50)
+            return generation == networkGeneration ? result : nil
+        } catch {
+            guard generation == networkGeneration else { return nil }
+            throw error
+        }
+    }
+
+    func playTemporarily(_ songs: [RemoteSong]) {
+        guard canUseNetwork else { return }
+        requestedLocalID = nil
+        let generation = networkGeneration
+        player.enqueueTemporaryCandidates(songs) { [weak self] song in
+            guard let self, generation == networkGeneration else { throw CancellationError() }
+            return try await resolveTemporary(song)
+        }
+    }
+
+    private func resolveTemporary(_ song: RemoteSong) async throws -> [PlayerController.TemporaryAudio] {
+        guard canUseNetwork, let service, let client else { throw CancellationError() }
+        if mode == .cellular {
+            let generation = networkGeneration
+            defer { accountTraffic(from: client) }
+            let enabled = Set(Self.builtInSources.filter(sourceEnabled).map(\.id))
+            let previews = CellularPreview()
+            let canUseFallback = enabled.contains("pyncmd")
+            if enabled.contains("netease") {
+                do {
+                    let response = try await service.callDictionary("mini.preview", params: ["id": song.id])
+                    guard generation == networkGeneration, !Task.isCancelled else { throw CancellationError() }
+                    let url = try audioURL(response["url"] as? String)
+                    let file = try await previews.load(from: url, count: addTraffic)
+                    return [.init(url: file, sourceLabel: "标准音质试听", preview: true)]
+                } catch {
+                    guard canUseFallback, generation == networkGeneration, !Task.isCancelled else { throw error }
+                }
+            }
+            guard canUseFallback else {
+                throw FFIClientError.bridge(code: "PreviewUnavailable", message: "请启用网易云官方或 GD 音乐台（网易云）音源")
+            }
+            let url = try await previews.lookupFallback(songID: song.id, count: addTraffic)
+            guard generation == networkGeneration, !Task.isCancelled else { throw CancellationError() }
+            let file = try await previews.load(from: url, count: addTraffic)
+            return [.init(url: file, sourceLabel: "标准音质试听", preview: true)]
+        }
+        let candidates = try await service.resolveCandidates(song: song, excluding: excludedSources)
+        return candidates.compactMap { candidate in
+            guard let url = try? audioURL(candidate.url) else { return nil }
+            return .init(url: url, sourceLabel: candidate.sourceLabel)
+        }
+    }
+
+    private func audioURL(_ string: String?) throws -> URL {
+        guard let string, let url = URL(string: string), ["https", "http"].contains(url.scheme ?? "") else {
+            throw FFIClientError.bridge(code: "InvalidURL", message: "音源地址无效")
+        }
+        return url
+    }
+
+    private func accountTraffic(from source: FFIClient) {
+        guard client === source else { return }
+        let bytes = source.networkBytes
+        if bytes > countedAPIBytes {
+            addTraffic(bytes - countedAPIBytes)
+            countedAPIBytes = bytes
+        }
+    }
+
+    private func addTraffic(_ bytes: UInt64) {
+        guard bytes > 0 else { return }
+        cellularBytes += bytes
+        UserDefaults.standard.set(String(cellularBytes), forKey: "miniCellularBytes")
+    }
+
+    func download(song: RemoteSong) async -> Bool {
+        guard canDownload, let downloads else { return false }
+        return await downloads.enqueue(song: song, directory: downloadsDirectory?.path, excluding: excludedSources)
+    }
+
+    func retryDownload(id: Int64) async {
+        guard canDownload else { return }
+        await downloads?.retry(id: id, excluding: excludedSources)
+    }
+
+    func refreshSession() async {
+        guard let service = wifiService else { return }
+        let snapshot = try? await service.sessionSnapshot()
+        guard wifiService === service else { return }
+        session = snapshot
+    }
+
+    func completeLogin(cookie: String) async -> Bool {
+        guard let service = wifiService else { return false }
+        do {
+            try await service.setCookie(cookie)
+            await refreshSession()
+            return wifiService === service && session?.loggedIn == true
+        } catch { return false }
+    }
+
+    func signOut() async throws {
+        guard let service = wifiService else { return }
+        _ = try await service.logout()
+        await refreshSession()
+    }
+
+    var artistConnectivity: UUID? { canUseNetwork ? networkGeneration : nil }
+
+    func readArtistCatalog<T>(_ read: (BridgeService) async throws -> T) async throws -> T {
+        guard let generation = artistConnectivity, let service, let client else {
+            throw URLError(.notConnectedToInternet)
+        }
+        let metered = mode == .cellular
+        defer { if metered { accountTraffic(from: client) } }
+        let result = try await read(service)
+        guard artistConnectivity == generation, !Task.isCancelled else { throw CancellationError() }
+        return result
+    }
+
+    func refreshArtistExplore() async {
+        guard let account = artistAccount else { return }
+        await refreshFollowedArtists()
+        if artistAccount == account { artistFeedRevision += 1 }
+    }
+
+    func refreshFollowedArtists() async {
+        guard let account = artistAccount, let service = wifiService, followMutation == nil else { return }
+        let ticket = UUID()
+        followRequest = ticket
+        followError = nil
+        do {
+            let artists = try await service.followedArtists()
+            guard !Task.isCancelled, artistAccount == account, followRequest == ticket else { return }
+            followedArtists = artists
+        } catch {
+            guard !Task.isCancelled, artistAccount == account, followRequest == ticket else { return }
+            followError = DownloadStore.describe(error)
+        }
+    }
+
+    func toggleArtistFollow(_ artist: RemoteArtist) async {
+        guard let account = artistAccount, let service = wifiService,
+              let followedArtists, followMutation == nil else { return }
+        let follow = !followedArtists.contains { $0.id == artist.id }
+        followRequest = UUID()
+        followMutation = artist.id
+        defer { if artistAccount == account { followMutation = nil } }
+        do {
+            try await service.setFollowed(follow, artistID: artist.id, userID: account.userID)
+            guard artistAccount == account else { return }
+            self.followedArtists = follow ? [artist] + followedArtists : followedArtists.filter { $0.id != artist.id }
+        } catch {
+            guard artistAccount == account else { return }
+            toasts.show(error)
+        }
+    }
+
+    func sourceEnabled(_ source: Source) -> Bool {
+        sourceFlags[source.id] ?? (source.id == "netease" || (session?.sources ?? ["pyncmd", "gdmusic", "kugou"]).contains(source.id))
+    }
+
+    func setSource(_ source: Source, enabled: Bool) {
+        sourceFlags[source.id] = enabled
+        UserDefaults.standard.set(sourceFlags, forKey: "miniSourceFlags")
+    }
+
+    private var excludedSources: [String] { Self.builtInSources.filter { !sourceEnabled($0) }.map(\.id) }
+
+    private func refreshPlaybackMedia() {
+        mediaTask?.cancel()
+        playbackMedia = nil
+        guard let track = player.currentTrack else { return }
+        let localURL = player.currentLocalURL
+        let service = wifiService
+        mediaTask = Task { [weak self] in
+            guard let self else { return }
+            await mediaCache.load(track, localURL: localURL, service: service) { [weak self] media in
+                guard let self, !Task.isCancelled, player.currentTrack == track else { return }
+                playbackMedia = media
+            }
+        }
+    }
+
+    private static func localSong(filename: String, task: DownloadTask?) -> RemoteSong {
+        RemoteSong(
+            id: task?.id ?? 0, name: task?.name ?? filename,
+            artists: task.map { [RemoteArtist(id: 0, name: $0.artist)] } ?? [],
+            album: RemoteAlbum(id: 0, name: "本地下载", picUrl: ""), durationMs: task?.durationMs ?? 0
         )
-        player.playLocal(song: song, url: url)
     }
 }

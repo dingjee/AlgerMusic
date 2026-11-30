@@ -1,4 +1,4 @@
-# AGENTS — iOS 极简版（`ios/mini` 分支）
+# AGENTS — iOS 极简版（`ios-mini` 分支）
 
 Always use English for agent work. Be ultra-concise and minimize token use without skipping required checks.
 
@@ -9,15 +9,17 @@ Always use English for agent work. Be ultra-concise and minimize token use witho
 
 给妈妈做一个**极简的 iPhone 播放 & 下载 App**：
 
-- 只做四件事：**搜索 → 播放 / 下载 / 本地（已下载）**；
-- 长辈友好：大字号、大按钮、少层级、无复杂设置、无账号概念（首次替她登录一次即可）；
-- 明确不做：歌单管理、推荐雷达、私人 FM、均衡器、多语言、桌面端功能对齐……
+- 长辈友好：大字号、大按钮、少层级。黑白主题跟随系统。
+- Wi-Fi 下打开「探索」，匿名搜索、播放和查看热门歌单。登录网易云后可使用私人 FM、每日推荐、关注艺人及关注艺人新曲。手动管理内置和自定义音源。
+- 无 Wi-Fi 时默认打开「播放」，顺序或随机播放 App 文件及共享文件夹里的本机音频。蜂窝数据需主动开启，仅处理搜索、公开艺人曲目和标准音质试听并记录用量估算。下载始终使用 Wi-Fi 和最佳可用音质。
+- 在线曲目按临时队列播放，结束后回到本地队列。封面与歌词仅在 Wi-Fi 下获取并保存在本机。
+- 不做歌单管理、均衡器、多语言或桌面功能对齐。
 
-完整版在 `ios/full` 独立演进。Mini 使用原有 App Store Connect 记录
+完整版在 `ios-full` 独立演进。Mini 使用原有 App Store Connect 记录
 `com.alger.music.ios.minimal`，继续使用原测试组和安装身份。
 
-「已下载 → 音乐文件夹」支持关联「文件」里的目录（例如 VLC）。可以直接播放、
-改名、在授权目录内移动，或在确认后删除原文件。取消关联只移除授权记录。
+「媒体库 → 共享文件夹」支持关联「文件」里的目录（例如 VLC）。可以直接播放、
+改名、在授权目录内移动，或在确认后删除原文件。取消关联只移除授权记录。「清理」隐藏已完成记录，「显示完整历史」可在原列表展开。
 
 ## 技术路线（已定，勿再讨论）
 
@@ -41,7 +43,7 @@ crates/alger-ffi/src/lib.rs      进程内 C ABI：init / call / shutdown + 行�
 native/ios/ffi/alger_ffi.h       C 头文件（与 alger-ffi 的 C ABI 一一对应）
 native/ios/Package.swift         SwiftPM：binaryTarget(AlgerFFI) + AlgerKit + 测试
 native/ios/Sources/AlgerKit/     FFIClient / BridgeService / 模型 / 播放器 / 下载
-native/ios/Sources/AlgerApp/     SwiftUI 应用层（登录门 + 找歌 / 播放 / 已下载）
+native/ios/Sources/AlgerApp/     SwiftUI 应用层（探索 / 播放 / 媒体库）
 native/ios/App/project.yml       Xcode 工程唯一真源（xcodegen 生成 .xcodeproj）
 scripts/build-ios-ffi.sh         构建各平台 slice → libs/AlgerFFI.xcframework
 scripts/test-ios-swift.sh        宿主（macOS）跑 Swift 包测试
@@ -78,7 +80,7 @@ cargo test --manifest-path crates/alger-ffi/Cargo.toml
      传给 Rust**（`ContainerPaths`）——`alger-core` 里的 `dirs` crate 在 iOS
      不可靠；
    - 后台播放：`UIBackgroundModes: audio` + AVAudioSession `.playback`；
-   - 登录：WKWebView 只用于登录页，取 `MUSIC_U` Cookie 交桥接校验后落盘。
+   - 联网：Wi-Fi、蜂窝试听和离线桥接使用不同权限。切断 Wi-Fi 会关闭 Wi-Fi 桥接并暂停在途下载。
 3. **签名**：Team `MFMGY838LG`、自动签名；bundle id `com.alger.music.ios.minimal`
    （不与 Tauri 版 `com.alger.music.ios` 冲突）。
 4. **不破坏既有资产**：`dist/`、`~/Library` 用户数据、`.tools/` 一律不碰；

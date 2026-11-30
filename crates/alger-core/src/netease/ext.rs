@@ -104,6 +104,21 @@ impl NeteaseClient {
         parse_artist_sublist_page(&res)
     }
 
+    pub async fn set_artist_follow(&self, id: i64, followed: bool) -> Result<(), ApiError> {
+        if !self.has_cookie() { return Err(ApiError::NeedLogin); }
+        let path = if followed { "/api/artist/sub" } else { "/api/artist/unsub" };
+        self.weapi(path, json!({ "artistId": id, "artistIds": format!("[{id}]") })).await?;
+        Ok(())
+    }
+
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<Artist>, ApiError> {
+        let response = self.eapi_with_fallback(
+            "/api/cloudsearch/pc", json!({ "s": query, "type": 100, "limit": 12, "offset": 0 }),
+        ).await?;
+        Ok(response["result"]["artists"].as_array().into_iter().flatten()
+            .filter_map(Artist::from_value_raw).filter(|artist| artist.id > 0).collect())
+    }
+
     /// 关注艺人的新歌 / 新作（按艺人分组）。
     ///
     /// 上游 `artist_new_song.js` 实际发送的是
@@ -120,12 +135,14 @@ impl NeteaseClient {
                 artist_new_works_payload(limit, before_timestamp),
             )
             .await?;
-        let data = res
-            .get("data")
-            .and_then(|d| d.as_array())
-            .cloned()
-            .unwrap_or_default();
-        Ok(data.iter().filter_map(ArtistNewWorks::from_value).collect())
+        let data = res["data"].as_array()
+            .or_else(|| res["data"]["newWorks"].as_array())
+            .ok_or_else(|| ApiError::Decode("关注艺人新曲响应格式异常".into()))?;
+        let works: Vec<_> = data.iter().filter_map(ArtistNewWorks::from_value).collect();
+        if !data.is_empty() && works.is_empty() {
+            return Err(ApiError::Decode("关注艺人新曲缺少有效曲目".into()));
+        }
+        Ok(works)
     }
 
     /// 专辑内容（`/api/v1/album/{id}`）：专辑信息 + 曲目列表。
@@ -303,6 +320,50 @@ impl NeteaseClient {
             .await?;
         parse_similar_songs(&res)
     }
+
+    /// 每日推荐歌曲（`/api/v3/discovery/recommend/songs`，需登录）。
+    ///
+    /// 上游 `recommend_songs.js`（weapi，请求体只有可缺的 `afresh`）；
+    /// 推荐列表在 `data.dailySongs`（标准歌曲对象，`Song::from_value` 归一化）。
+    pub async fn daily_songs(&self) -> Result<Vec<Song>, ApiError> {
+        let res = self
+            .weapi("/api/v3/discovery/recommend/songs", json!({}))
+            .await?;
+        parse_daily_songs(&res)
+    }
+
+}
+
+/// 解析每日推荐响应（**结构错误与合法空数组严格区分**）。
+///
+/// - `data.dailySongs` 优先，其次顶层 `dailySongs`（上游变体）；
+/// - 都没有 → `ApiError::Decode`（结构不识别，不是「没有推荐」）；
+/// - 是数组但为空 → 合法空结果；
+/// - 数组非空却一条都解析不出 → `ApiError::Decode`（条目结构不识别）。
+pub(crate) fn parse_daily_songs(res: &Value) -> Result<Vec<Song>, ApiError> {
+    let raw = res
+        .get("data")
+        .and_then(|d| d.get("dailySongs"))
+        .or_else(|| res.get("dailySongs"));
+    let raw = match raw {
+        Some(value) => value,
+        None => {
+            return Err(ApiError::Decode(
+                "每日推荐响应缺少 data.dailySongs 字段（结构不识别）".into(),
+            ))
+        }
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        ApiError::Decode("每日推荐响应的 dailySongs 不是数组（结构不识别）".into())
+    })?;
+    let songs: Vec<Song> = arr.iter().filter_map(Song::from_value).collect();
+    if arr.len() > 0 && songs.is_empty() {
+        return Err(ApiError::Decode(format!(
+            "每日推荐返回 {} 条但全部无法解析（条目结构不识别）",
+            arr.len()
+        )));
+    }
+    Ok(songs)
 }
 
 /// 解析相似歌曲响应（**结构错误与合法空数组严格区分**）。
@@ -514,22 +575,16 @@ pub struct ArtistNewWorks {
 
 impl ArtistNewWorks {
     fn from_value(v: &Value) -> Option<Self> {
-        let artist = v
-            .get("artist")
-            .and_then(Artist::from_value_raw)
-            .unwrap_or(Artist {
-                id: 0,
-                name: String::new(),
-            });
-        let songs = v
-            .get("songs")
-            .and_then(|s| s.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let songs: Vec<Song> = songs.iter().filter_map(Song::from_value).collect();
-        if songs.is_empty() {
-            return None;
-        }
+        let grouped = v["songs"].as_array().or_else(|| v["songList"].as_array());
+        let songs: Vec<_> = if let Some(grouped) = grouped {
+            grouped.iter().filter_map(Song::from_value).collect()
+        } else {
+            Song::from_value(v.get("song").unwrap_or(v)).into_iter().collect()
+        };
+        let first = songs.first()?;
+        let artist = v.get("artist").and_then(Artist::from_value_raw)
+            .or_else(|| first.artists.first().cloned())
+            .unwrap_or(Artist { id: 0, name: String::new() });
         Some(ArtistNewWorks { artist, songs })
     }
 }

@@ -142,7 +142,7 @@ impl NeteaseClient {
         let mut data = json!({
             "ids": format!("[{}]", id),
             "level": level,
-            "encodeType": "flac",
+            "encodeType": if level == "standard" && self.is_metered() { "mp3" } else { "flac" },
         });
         if level == "sky" {
             if let Some(obj) = data.as_object_mut() {

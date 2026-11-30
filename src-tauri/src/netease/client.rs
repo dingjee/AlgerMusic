@@ -45,12 +45,17 @@ pub enum ApiError {
 /// 网易云接口客户端。
 pub struct NeteaseClient {
     http: reqwest::Client,
+    meter: Option<std::sync::atomic::AtomicU64>,
     cookie: RwLock<Option<Arc<SessionCookie>>>,
 }
 
 impl NeteaseClient {
     /// 创建客户端。
     pub fn new() -> Self {
+        Self::with_metering(false)
+    }
+
+    pub fn with_metering(metered: bool) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -59,8 +64,17 @@ impl NeteaseClient {
             .expect("build reqwest client");
         Self {
             http,
+            meter: metered.then(Default::default),
             cookie: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn is_metered(&self) -> bool {
+        self.meter.is_some()
+    }
+
+    pub fn network_bytes(&self) -> u64 {
+        self.meter.as_ref().map_or(0, |n| n.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// 设置登录 Cookie。
@@ -186,16 +200,22 @@ impl NeteaseClient {
         if let Some(r) = referer {
             req = req.header("Referer", r);
         }
-        let resp = req
-            .form(form)
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let request = req.form(form).build().map_err(|e| ApiError::Network(e.to_string()))?;
+        let outgoing = request.body().and_then(|body| body.as_bytes()).map_or(0, |bytes| bytes.len());
+        let mut response = self.http.execute(request).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = response.status();
+        let text = if let Some(meter) = &self.meter {
+            use std::sync::atomic::Ordering::Relaxed;
+            meter.fetch_add(outgoing as u64, Relaxed);
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| ApiError::Network(e.to_string()))? {
+                meter.fetch_add(chunk.len() as u64, Relaxed);
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            response.text().await.map_err(|e| ApiError::Network(e.to_string()))?
+        };
         if !status.is_success() {
             return Err(ApiError::Network(format!("HTTP {}", status.as_u16())));
         }

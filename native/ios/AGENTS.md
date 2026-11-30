@@ -1,4 +1,4 @@
-# AGENTS — iOS 完整版（`ios/full` 分支）
+# AGENTS — iOS 完整版（`ios-full` 分支）
 
 Always use English for agent work. Be ultra-concise and minimize token use without skipping required checks.
 
@@ -16,7 +16,7 @@ Always use English for agent work. Be ultra-concise and minimize token use witho
 > 状态与验收记录以本文件 + `DEV.md`「iOS 完整版」进度章节为准。
 
 - 安装身份 `com.alger.music.ios.full`，显示名 `Alger Music`，App Store Connect
-  使用独立应用记录。原 `com.alger.music.ios.minimal` 只用于 `ios/mini`。
+  使用独立应用记录。原 `com.alger.music.ios.minimal` 只用于 `ios-mini`。
   两款 App 可同时安装，各自使用系统分配的数据容器。
 - 设置 → Music Folders 通过系统文件选择器关联原文件夹。歌曲可原地排队播放、
   改名或在授权范围内移动，删除原文件需要确认。取消关联只移除授权记录。

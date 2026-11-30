@@ -1261,8 +1261,8 @@ scripts/build-ios.sh --install  # 构建 + 安装到已连接的真机（devicec
 
 | 分支 | 桌面显示名 | Bundle ID | App Store Connect |
 |---|---|---|---|
-| `ios/full` | Alger Music | `com.alger.music.ios.full` | [Alger Music Full](https://appstoreconnect.apple.com/apps/6840482645/distribution)，SKU `alger-music-ios-full` |
-| `ios/mini` | Alger Music Mini | `com.alger.music.ios.minimal` | [Alger Music mini](https://appstoreconnect.apple.com/apps/6832878196/distribution)，沿用原测试组 |
+| `ios-full` | Alger Music | `com.alger.music.ios.full` | [Alger Music Full](https://appstoreconnect.apple.com/apps/6840482645/distribution)，SKU `alger-music-ios-full` |
+| `ios-mini` | Alger Music Mini | `com.alger.music.ios.minimal` | [Alger Music mini](https://appstoreconnect.apple.com/apps/6832878196/distribution)，沿用原测试组 |
 
 两款使用同一签名团队 `MFMGY838LG`。从各自分支运行 `sh scripts/build-ios-testflight.sh`，
 归档和导出产物分别叫 `AlgerMusicFull` 和 `AlgerMusicMinimal`。两款可并存，

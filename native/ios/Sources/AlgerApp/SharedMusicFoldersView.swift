@@ -33,10 +33,8 @@ struct SharedMusicFoldersView: View {
                         Label(folder.name, systemImage: "folder")
                             .frame(minHeight: 44)
                     }
-                    .swipeActions {
-                        Button(text("Unlink", "取消关联"), role: .destructive) {
-                            save(folders.filter { $0.id != folder.id })
-                        }
+                    .miniRemoveAction(LocalizedStringKey(text("Unlink", "取消关联"))) {
+                        save(folders.filter { $0.id != folder.id })
                     }
                 }
             } footer: {
@@ -44,6 +42,7 @@ struct SharedMusicFoldersView: View {
                           "在「文件」里选择一个文件夹，例如 VLC。歌曲在原位置播放，取消关联会保留原文件。"))
             }
         }
+        .modifier(MiniReadingColumn())
         .navigationTitle(text("Music Folders", "共享文件夹"))
         .sheet(isPresented: $showingPicker) {
             SharedMusicFolderPicker { result in
@@ -117,40 +116,25 @@ private struct SharedMusicFolderDetail: View {
                         }
                         .buttonStyle(.plain)
                         Menu {
-                            if model.canUseNetwork {
-                                Button {
-                                    model.artistSelection = ArtistSelection(songID: 0, artists: [], sharedFile: file)
-                                } label: {
-                                    Label("查看艺人", systemImage: "person.crop.circle")
-                                }
-                            }
-                            Button {
-                                newName = file.title
-                                fileToRename = file
-                            } label: {
-                                Label(text("Rename", "改名"), systemImage: "pencil")
-                            }
-                            Button {
-                                fileToMove = file
-                            } label: {
-                                Label(text("Move", "移动"), systemImage: "folder")
-                            }
-                            .disabled(snapshot.directories.count < 2)
-                            Button(role: .destructive) {
-                                fileToDelete = file
-                            } label: {
-                                Label(text("Delete Original", "删除原文件"), systemImage: "trash")
-                            }
+                            fileActions(file, canMove: snapshot.directories.count >= 2)
                         } label: {
                             Image(systemName: "ellipsis.circle")
                                 .frame(minWidth: 44, minHeight: 44)
                         }
                         .accessibilityLabel(text("Manage \(file.title)", "管理 \(file.title)"))
                     }
+                    .contentShape(Rectangle())
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        deleteAction(file)
+                    }
+                    .contextMenu {
+                        fileActions(file, canMove: snapshot.directories.count >= 2)
+                    }
                     .disabled(isWorking)
                 }
             }
         }
+        .modifier(MiniReadingColumn())
         .navigationTitle(snapshot?.folder.name ?? folder.name)
         .task(id: scenePhase) {
             if scenePhase == .active { await reload() }
@@ -192,6 +176,38 @@ private struct SharedMusicFolderDetail: View {
         }
     }
 
+    @ViewBuilder
+    private func fileActions(_ file: SharedMusicFile, canMove: Bool) -> some View {
+        if model.canUseNetwork {
+            Button {
+                model.artistSelection = ArtistSelection(songID: 0, artists: [], sharedFile: file)
+            } label: {
+                Label("查看艺人", systemImage: "person.crop.circle")
+            }
+        }
+        Button {
+            newName = file.title
+            fileToRename = file
+        } label: {
+            Label(text("Rename", "改名"), systemImage: "pencil")
+        }
+        Button {
+            fileToMove = file
+        } label: {
+            Label(text("Move", "移动"), systemImage: "folder")
+        }
+        .disabled(!canMove)
+        deleteAction(file)
+    }
+
+    private func deleteAction(_ file: SharedMusicFile) -> some View {
+        Button(role: .destructive) {
+            fileToDelete = file
+        } label: {
+            Label(text("Delete Original", "删除原文件"), systemImage: "trash")
+        }
+    }
+
     @MainActor private func reload() async {
         guard !isWorking else { return }
         isWorking = true
@@ -225,8 +241,12 @@ private struct SharedMusicFolderDetail: View {
         isWorking = true
         Task {
             defer { isWorking = false }
-            do { try await Task.detached(priority: .userInitiated, operation: perform).value }
-            catch { toasts.show(error, needsAttention: true) }
+            do {
+                try await Task.detached(priority: .userInitiated, operation: perform).value
+                model.refreshLocalQueue()
+            } catch {
+                toasts.show(error, needsAttention: true)
+            }
             await scan()
         }
     }

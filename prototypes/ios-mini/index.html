@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alger Music Mini · iPad wireframe</title>
+  <link rel="stylesheet" href="wireframe.css">
+  <script src="wireframe.js" defer></script>
+</head>
+<body>
+  <header class="preview-header">
+    <h1>Alger Music Mini <span>iPad wireframe</span></h1>
+    <div class="preview-tools">
+      <div class="presets" role="group" aria-label="Window size">
+        <button type="button" data-size="1194,834" aria-pressed="true">Landscape</button>
+        <button type="button" data-size="820,1180" aria-pressed="false">Portrait</button>
+        <button type="button" data-size="540,850" aria-pressed="false">Narrow window</button>
+      </div>
+      <label>Network
+        <select id="network">
+          <option value="guest">Wi-Fi · Guest</option>
+          <option value="account">Wi-Fi · Signed in</option>
+          <option value="cellular-off">Cellular · Off</option>
+          <option value="cellular-on">Cellular · On</option>
+          <option value="offline">Offline</option>
+        </select>
+      </label>
+    </div>
+    <p id="preview-caption"><span id="dimensions">1194 × 834 pt</span> · Sample content and playback controls</p>
+  </header>
+
+  <main>
+    <div class="preview-stage" id="preview-stage">
+      <div class="device" id="device" lang="zh-CN">
+        <div class="shell">
+          <nav class="navigation" aria-label="主导航">
+            <button type="button" data-page="explore">
+              <span class="icon search" aria-hidden="true"></span><span>探索</span>
+            </button>
+            <button type="button" data-page="play" aria-current="page">
+              <span class="icon play" aria-hidden="true">▶</span><span>播放</span>
+            </button>
+            <button type="button" data-page="library">
+              <span class="icon library" aria-hidden="true">♫</span><span>媒体库</span>
+            </button>
+          </nav>
+
+          <section class="page" id="play" aria-labelledby="play-title">
+            <header class="page-header"><h2 id="play-title">正在播放</h2></header>
+            <div class="player" id="player">
+              <div class="player-content">
+                <div class="track scroll-region">
+                  <div class="cover" aria-hidden="true"><span>♪</span></div>
+                  <h3 id="track-title" aria-live="polite">山间来信</h3>
+                  <p id="track-artist">林晓</p>
+                  <p class="muted">本地音乐</p>
+                </div>
+                <div class="detail">
+                  <div class="switches detail-switches" role="group" aria-label="播放详情">
+                    <button type="button" data-detail="track" aria-pressed="false" class="compact-only">曲目</button>
+                    <button type="button" data-detail="lyrics" aria-pressed="true">歌词</button>
+                    <button type="button" data-detail="queue" aria-pressed="false">接下来</button>
+                  </div>
+                  <div class="detail-body scroll-region">
+                    <div id="lyrics" class="lyrics">
+                      <p>天光慢慢越过山脊</p>
+                      <p class="current-lyric" aria-current="true">风把你的来信吹过山谷</p>
+                      <p>我沿着小路等雨停</p>
+                      <p>远处灯火落进河里</p>
+                    </div>
+                    <ul id="queue" class="rows" hidden></ul>
+                  </div>
+                </div>
+              </div>
+              <div class="controls">
+                <progress id="progress" max="212" value="78" aria-label="播放进度"></progress>
+                <div class="times"><span id="elapsed">1:18</span><span id="duration">3:32</span></div>
+                <div class="transport">
+                  <button type="button" id="previous" aria-label="上一首">|◀</button>
+                  <button type="button" id="toggle-play" aria-label="暂停">Ⅱ</button>
+                  <button type="button" id="next" aria-label="下一首">▶|</button>
+                </div>
+                <div class="switches" role="group" aria-label="本地播放顺序">
+                  <button type="button" data-order="sequential" aria-pressed="true">顺序播放</button>
+                  <button type="button" data-order="shuffle" aria-pressed="false">随机播放</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="page" id="explore" aria-labelledby="explore-title" hidden>
+            <header class="page-header">
+              <h2 id="explore-title">探索</h2>
+              <div id="wifi-tools" class="toolbar"><span>音源</span><span id="account-label">登录</span></div>
+            </header>
+            <div class="reading-column">
+              <form id="search-form" role="search">
+                <input type="search" id="query" aria-label="歌名或歌手" placeholder="歌名或歌手" required>
+                <button type="submit">搜索</button>
+              </form>
+              <div class="scroll-region browse">
+                <div id="cellular" hidden>
+                  <button type="button" id="cellular-toggle" class="row-link">使用蜂窝数据继续</button>
+                  <p class="muted">蜂窝数据仅用于搜索、公开艺人曲目及标准音质试听。下载需要 Wi-Fi。</p>
+                </div>
+                <p id="offline-message" class="muted" hidden>请连接 Wi-Fi</p>
+                <section id="search-results" aria-labelledby="search-title" hidden>
+                  <h3 id="search-title">搜索结果</h3>
+                  <p id="no-results" class="muted" role="status" hidden>没有找到曲目</p>
+                  <ul id="result-list" class="rows"></ul>
+                </section>
+                <section id="account-content" hidden>
+                  <h3>为你推荐</h3>
+                  <ul class="rows">
+                    <li>私人 FM</li><li>每日推荐</li><li>关注艺人</li><li>关注艺人新曲</li>
+                  </ul>
+                </section>
+                <section id="public-playlists" aria-labelledby="playlists-title">
+                  <h3 id="playlists-title">热门歌单</h3>
+                  <ul class="rows">
+                    <li><div>周末慢慢听<small>轻音乐</small></div><span aria-hidden="true">›</span></li>
+                    <li><div>散步时的歌<small>华语民谣</small></div><span aria-hidden="true">›</span></li>
+                    <li><div>窗边的雨声<small>舒缓钢琴</small></div><span aria-hidden="true">›</span></li>
+                  </ul>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section class="page" id="library" aria-labelledby="library-title" hidden>
+            <header class="page-header">
+              <h2 id="library-title">媒体库</h2>
+              <div id="library-tools" class="toolbar"><span>清理</span></div>
+            </header>
+            <div class="reading-column scroll-region browse">
+              <div id="library-root">
+                <button type="button" id="open-folders" class="row-link">共享文件夹 <span aria-hidden="true">›</span></button>
+                <section aria-labelledby="history-title">
+                  <h3 id="history-title">下载历史</h3>
+                  <ul class="rows">
+                    <li><div>山间来信<small>林晓 · 已完成</small></div><button type="button" class="row-action" data-track="0" aria-label="播放山间来信">▶</button></li>
+                    <li><div>凌晨的轮渡<small>陈白 · 已完成</small></div><button type="button" class="row-action" data-track="1" aria-label="播放凌晨的轮渡">▶</button></li>
+                  </ul>
+                </section>
+              </div>
+              <div id="folder-view" hidden>
+                <button type="button" id="close-folders" class="row-link"><span>‹ 返回媒体库</span></button>
+                <h3>共享文件夹</h3>
+                <ul class="rows">
+                  <li><div>迟来的晴天<small>来自示例共享文件夹</small></div><button type="button" class="row-action" data-track="2" aria-label="播放迟来的晴天">▶</button></li>
+                </ul>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <section class="design" aria-labelledby="design-title">
+      <h2 id="design-title">Layout proposal</h2>
+      <div class="layout-notes">
+        <section><h3>Wide · 1,080 pt and up</h3><p>Keep the three destinations in a leading sidebar. Playback puts cover, track and transport on the left, with lyrics or the upcoming queue independently scrollable on the right.</p></section>
+        <section><h3>Regular · 640–1,079 pt</h3><p>Keep the sidebar. Stack artwork, lyrics or queue in one scrolling column. Pin transport below it so the main buttons stay within reach.</p></section>
+        <section><h3>Compact · Under 640 pt</h3><p>Move the three destinations to the bottom. Show one of track, lyrics or queue at a time above transport. The iPhone uses its existing layout.</p></section>
+      </div>
+      <ul class="behavior">
+        <li>Use window width for layout. A resize preserves the selected destination, navigation path, search and playback detail. The keyboard changes the space available to scroll.</li>
+        <li>Explore pins search above a centered list. Tapping a result adds it to the temporary queue while Explore stays open. Media Library puts Shared Folders first and Download History below it. Both lists cap at 640 pt.</li>
+        <li>Use system light and dark colors, Dynamic Type, VoiceOver labels and touch targets of at least 44 pt. At accessibility text sizes, allow the player to stack when both panes need more room.</li>
+        <li>Mini opens Explore on Wi-Fi and Play otherwise. Cellular listening is opt-in, with standard-quality previews and Wi-Fi-only downloads.</li>
+        <li>Use a neutral cover placeholder when art is missing. Hide unavailable lyrics or queue controls. With an empty local queue, show a single action to open Media Library.</li>
+        <li>Swipe left or long-press an upcoming track to remove it from the queue. In Media Library, both gestures reveal deletion with confirmation for downloaded and shared audio files.</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

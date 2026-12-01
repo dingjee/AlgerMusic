@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DownloadsView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.miniLayout) private var layout
 
     var body: some View {
         NavigationStack {
@@ -12,6 +13,8 @@ struct DownloadsView: View {
                 } else {
                     List {
                         SharedFoldersRow()
+                        HomeDownloadSettingsRow()
+                        HomeDownloadedTracks()
                         Section("下载历史") {
                             if model.fatalError == nil { ProgressView() }
                             else { Text("下载历史暂不可用").foregroundStyle(.secondary) }
@@ -20,8 +23,9 @@ struct DownloadsView: View {
                     .listStyle(.plain)
                 }
             }
+            .modifier(MiniReadingColumn())
             .navigationTitle("媒体库")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(layout == .phone ? .large : .inline)
         }
     }
 }
@@ -44,15 +48,31 @@ private struct DownloadLibrary: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var store: DownloadStore
     @AppStorage("miniDownloadListClearedAt") private var clearedAt = 0.0
+    @AppStorage("miniRemovedDownloadRecords") private var removedData = Data()
     @State private var confirmingClear = false
     @State private var showingFullHistory = false
+    @State private var pendingDeletion: DownloadTask?
+
+    private var retainedTasks: [DownloadTask] {
+        let removed = removedRecords
+        return store.tasks.filter { task in
+            task.isActive || (removed[String(task.id)].map { $0 < task.updatedAt } ?? true)
+        }
+    }
+
+    private var removedRecords: [String: Double] {
+        (try? JSONDecoder().decode([String: Double].self, from: removedData)) ?? [:]
+    }
 
     var body: some View {
         List {
             SharedFoldersRow()
+            HomeDownloadSettingsRow()
+            HomeDownloadedTracks()
             Section("下载历史") {
-                let visible = showingFullHistory ? store.tasks : store.tasks.filter { !isHidden($0) }
-                let hasHidden = store.tasks.contains(where: isHidden)
+                let tasks = retainedTasks
+                let visible = showingFullHistory ? tasks : tasks.filter { !isHidden($0) }
+                let hasHidden = tasks.contains(where: isHidden)
                 if visible.isEmpty && !hasHidden {
                     Text("还没有下载")
                         .font(ElderUI.rowTitleFont)
@@ -65,6 +85,7 @@ private struct DownloadLibrary: View {
                         onPlay: { model.playDownload(task) },
                         onRetry: { Task { await model.retryDownload(id: task.id) } }
                     )
+                    .miniRemoveAction("删除", enabled: !task.isActive) { pendingDeletion = task }
                 }
                 if hasHidden {
                     Button(showingFullHistory ? "收起已清理记录" : "显示完整历史") {
@@ -83,7 +104,7 @@ private struct DownloadLibrary: View {
                         Text("清理")
                     }
                 }
-                .disabled(!store.tasks.contains { $0.isDone && !isHidden($0) })
+                .disabled(!retainedTasks.contains { $0.isDone && !isHidden($0) })
             }
         }
         .confirmationDialog("清理已完成列表？", isPresented: $confirmingClear, titleVisibility: .visible) {
@@ -94,11 +115,44 @@ private struct DownloadLibrary: View {
         } message: {
             Text("音乐文件和下载历史都会保留。")
         }
+        .alert("删除下载条目？", isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { task in
+            Button("删除", role: .destructive) {
+                if model.deleteDownload(task) {
+                    var removed = removedRecords
+                    removed[String(task.id)] = task.updatedAt
+                    if let data = try? JSONEncoder().encode(removed) { removedData = data }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { task in
+            Text(task.isDone ? "「\(task.name)」及其已下载文件会从媒体库删除。" : "「\(task.name)」的下载记录会从媒体库删除。")
+        }
         .refreshable { await store.refresh() }
     }
 
     private func isHidden(_ task: DownloadTask) -> Bool {
         task.isDone && task.updatedAt < clearedAt
+    }
+}
+
+private struct HomeDownloadedTracks: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if !model.homeDownloadedTracks.isEmpty {
+            Section("来自 iPad") {
+                ForEach(model.homeDownloadedTracks) { track in
+                    Button { model.playHomeDownload(track) } label: {
+                        Label(track.song.name, systemImage: "play.circle")
+                            .font(ElderUI.rowTitleFont)
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -136,12 +190,14 @@ struct DownloadRow: View {
             if task.isDone {
                 Button(action: onPlay) {
                     Image(systemName: "play.circle.fill").font(.system(size: 32))
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("播放 \(task.name)")
             } else if needsRetry {
                 Button(action: onRetry) {
                     Image(systemName: "arrow.clockwise.circle").font(.system(size: 32))
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canRetry)

@@ -86,7 +86,15 @@ public final class BridgeService {
     }
 
     public func resolveCandidates(song: RemoteSong, excluding sources: [String] = []) async throws -> [ResolvedAudio] {
-        let response = try await callDictionary("src.resolve", params: [
+        try await resolveCandidates(method: "src.resolve", song: song, excluding: sources)
+    }
+
+    public func resolveDownloadCandidates(song: RemoteSong, excluding sources: [String] = []) async throws -> [ResolvedAudio] {
+        try await resolveCandidates(method: "dl.resolve", song: song, excluding: sources)
+    }
+
+    private func resolveCandidates(method: String, song: RemoteSong, excluding sources: [String]) async throws -> [ResolvedAudio] {
+        let response = try await callDictionary(method, params: [
             "song": song.bridgePayload, "bestAvailable": true, "excludeSources": sources,
         ])
         guard let first = ResolvedAudio.parse(response) else {

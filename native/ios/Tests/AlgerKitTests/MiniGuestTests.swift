@@ -1,4 +1,4 @@
-import AlgerKit
+@testable import AlgerKit
 import Foundation
 import XCTest
 
@@ -80,7 +80,7 @@ final class MiniGuestTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture) }
         let client = try FFIClient(sessionPath: fixture.appendingPathComponent("session.json").path, miniNetwork: .cellular)
         defer { client.shutdown() }
-        for method in ["dl.enqueue", "dl.retry", "net.personalFm", "net.lyric", "session.setCookie", "src.resolve",
+        for method in ["dl.resolve", "dl.enqueue", "dl.retry", "net.personalFm", "net.lyric", "session.setCookie", "src.resolve",
                        "net.artistFollow", "net.artistSublist", "net.artistNewWorks"] {
             do {
                 _ = try await client.call(method)
@@ -228,6 +228,83 @@ final class MiniGuestTests: XCTestCase {
         player.prepareLocalQueue(tracks)
         player.play(at: 10)
         XCTAssertEqual(player.upcomingTracks(limit: 9).map(\.title), ["11", "0", "1", "2", "3", "4", "5", "6", "7"])
+    }
+
+    @MainActor
+    func testLocalQueueRemovalSurvivesRescanAndPreservesCurrentTrackAndShuffle() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let tracks = try (0..<5).map { index -> PlayerController.QueueItem in
+            let url = fixture.appendingPathComponent("\(index).mp3")
+            try Data([1, 2, 3]).write(to: url)
+            return .local(RemoteSong(id: 0, name: "\(index)", artists: [],
+                                     album: RemoteAlbum(id: 0, name: "", picUrl: ""), durationMs: 0), url: url)
+        }
+        let player = PlayerController()
+        player.prepareLocalQueue(tracks)
+        player.play(at: 2)
+        player.setOrder(.shuffled)
+        let upcoming = player.upcomingEntries(limit: 9)
+        let removed = try XCTUnwrap(upcoming.first)
+        let removedPath = try XCTUnwrap(removed.item.localID)
+
+        player.removeUpcoming(removed.id)
+        player.prepareLocalQueue(tracks)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: removedPath))
+        XCTAssertEqual(player.currentTrack, tracks[2])
+        XCTAssertEqual(player.upcomingEntries(limit: 9).map(\.id), upcoming.dropFirst().map(\.id))
+
+        player.removeUpcoming(.local(try XCTUnwrap(tracks[2].localID)))
+        XCTAssertEqual(player.queue.count, 4)
+        player.restoreLocalTrack(id: removedPath)
+        player.prepareLocalQueue(tracks)
+        XCTAssertTrue(player.queue.contains(removed.item))
+        for _ in 0..<8 {
+            player.playNext()
+            let entries = player.upcomingEntries(limit: 9)
+            XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
+        }
+    }
+
+    @MainActor
+    func testTemporaryQueueCanRemoveOneOccurrenceWithoutInterruptingTheCurrentTrack() throws {
+        let player = PlayerController()
+        let song = RemoteSong(id: 1, name: "Same song", artists: [],
+                              album: RemoteAlbum(id: 0, name: "", picUrl: ""), durationMs: 0)
+        player.enqueueTemporary([song, song, song]) { _ in throw CancellationError() }
+        let upcoming = player.upcomingEntries(limit: 9)
+        XCTAssertEqual(Set(upcoming.map(\.id)).count, 2)
+        let removed = try XCTUnwrap(upcoming.last)
+        player.removeUpcoming(removed.id)
+        player.removeUpcoming(removed.id)
+        XCTAssertEqual(player.temporaryCount, 2)
+        XCTAssertEqual(player.upcomingEntries(limit: 9).map(\.id), upcoming.dropLast().map(\.id))
+
+        let becomesCurrent = try XCTUnwrap(player.upcomingEntries(limit: 9).first)
+        player.playNext()
+        player.removeUpcoming(becomesCurrent.id)
+        XCTAssertEqual(player.temporaryCount, 1)
+        player.stopRemotePlayback()
+    }
+
+    @MainActor
+    func testDownloadDeletionRemovesAnOwnedFileAndRejectsExternalPaths() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let downloads = fixture.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let owned = downloads.appendingPathComponent("Owned.wav")
+        let unrelated = fixture.appendingPathComponent("Unrelated.wav")
+        let alias = downloads.appendingPathComponent("Alias.wav")
+        try Data([1]).write(to: owned)
+        try Data([2]).write(to: unrelated)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: unrelated)
+        XCTAssertThrowsError(try DownloadStore.deleteOwnedFile(at: unrelated, in: downloads))
+        XCTAssertThrowsError(try DownloadStore.deleteOwnedFile(at: alias, in: downloads))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+        try DownloadStore.deleteOwnedFile(at: owned, in: downloads)
+        try DownloadStore.deleteOwnedFile(at: owned, in: downloads)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: owned.path))
     }
 
     private func makeFixture() throws -> URL {

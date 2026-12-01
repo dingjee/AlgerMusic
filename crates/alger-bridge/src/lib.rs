@@ -874,6 +874,10 @@ pub async fn dispatch(b: &Bridge, method: &str, p: &Value) -> Res {
             Ok(json!({ "removed": true, "id": id }))
         }
         // ---------- 下载 ----------
+        "dl.resolve" if b.scope == BridgeScope::MiniWiFi => {
+            let song = parse_song(p.get("song").unwrap_or(p))?;
+            resolve_dispatch(b, &song, p, ResolvePurpose::Download).await
+        }
         "dl.enqueue" => {
             let dlq = b
                 .dlq

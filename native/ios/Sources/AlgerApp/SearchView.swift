@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SearchView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.miniLayout) private var layout
     @State private var keyword = ""
     @FocusState private var isSearchFocused: Bool
     @State private var results: [RemoteSong] = []
@@ -42,6 +43,7 @@ struct SearchView: View {
                     if searching { reader.scrollTo("searchResults", anchor: .top) }
                 }
             }
+            .modifier(MiniReadingColumn())
             .navigationTitle("探索")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -58,10 +60,13 @@ struct SearchView: View {
                     accountButton
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .safeAreaInset(edge: layout == .phone ? .bottom : .top, spacing: 0) {
                 if model.canUseNetwork { searchBar }
             }
             .task(id: model.artistAccount) { await model.refreshFollowedArtists() }
+            .onChange(of: model.selectedTab) { tab in
+                if tab != .explore { isSearchFocused = false }
+            }
             .refreshable { await model.refreshArtistExplore() }
             .sheet(isPresented: $showingLogin) { LoginView() }
         }
@@ -131,6 +136,7 @@ struct SearchView: View {
             TextField("歌名或歌手", text: $keyword)
                 .textFieldStyle(.roundedBorder)
                 .focused($isSearchFocused)
+                .frame(minHeight: 44)
                 .submitLabel(.search)
                 .onSubmit { Task { await search() } }
             Button { Task { await search() } } label: {
@@ -142,6 +148,7 @@ struct SearchView: View {
         .font(ElderUI.rowTitleFont)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        .modifier(MiniReadingColumn())
         .background(.bar)
     }
 
@@ -193,6 +200,7 @@ struct SearchView: View {
 struct SongRow: View {
     @EnvironmentObject private var model: AppModel
     @State private var downloading = false
+    @State private var sending = false
     let song: RemoteSong
     let onPlay: () -> Void
 
@@ -221,6 +229,26 @@ struct SongRow: View {
                 .buttonStyle(.plain)
                 .disabled(downloading)
                 .accessibilityLabel("下载 \(song.name)")
+                if model.homeDownloads.isPad {
+                    Button {
+                        Task {
+                            sending = true
+                            defer { sending = false }
+                            do {
+                                try await model.homeDownloads.send(song)
+                                model.toasts.show("已发送到 iPhone，等待家庭 Wi-Fi 下载", level: .success)
+                            } catch {
+                                model.toasts.show(error, needsAttention: true)
+                            }
+                        }
+                    } label: {
+                        if sending { ProgressView().frame(width: 44, height: 44) }
+                        else { Image(systemName: "iphone.and.arrow.forward").font(.title2).frame(width: 44, height: 44) }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending)
+                    .accessibilityLabel("发送 \(song.name) 到 iPhone")
+                }
             }
         }
         .padding(.vertical, 6)

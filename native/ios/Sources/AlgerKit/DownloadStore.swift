@@ -78,6 +78,28 @@ public final class DownloadStore: ObservableObject {
         return FileManager.default.fileExists(atPath: current.path) ? current : nil
     }
 
+    public func deleteDownloadedFile(for task: DownloadTask, in directory: URL) throws {
+        guard let url = localURL(for: task) else { return }
+        try Self.deleteOwnedFile(at: url, in: directory)
+    }
+
+    static func deleteOwnedFile(at url: URL, in directory: URL) throws {
+        let root = directory.resolvingSymlinksInPath().pathComponents
+        let file = url.resolvingSymlinksInPath().pathComponents
+        do {
+            let rootValues = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard rootValues.isDirectory == true, rootValues.isSymbolicLink != true,
+                  file.count > root.count, file.starts(with: root),
+                  values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try FileManager.default.removeItem(at: url)
+        } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+            // The file was already removed in Files.
+        }
+    }
+
     /// 错误转可读文案（界面直接显示）。
     public static func describe(_ error: Error) -> String {
         if let e = error as? FFIClientError { return e.errorDescription ?? String(describing: error) }

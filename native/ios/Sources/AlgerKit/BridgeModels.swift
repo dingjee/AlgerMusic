@@ -175,6 +175,7 @@ public struct ResolvedAudio: Equatable {
     public var source: String
     public var sourceLabel: String
     public var note: String?
+    public var format: String = ""
 
     public static func parse(_ value: Any?) -> ResolvedAudio? {
         let dict = JSONValue.dictionary(value)
@@ -183,7 +184,8 @@ public struct ResolvedAudio: Equatable {
             url: url,
             source: JSONValue.string(dict["source"]) ?? "",
             sourceLabel: JSONValue.string(dict["sourceLabel"]) ?? "",
-            note: JSONValue.string(dict["note"])
+            note: JSONValue.string(dict["note"]),
+            format: JSONValue.string(dict["format"]) ?? ""
         )
     }
 }

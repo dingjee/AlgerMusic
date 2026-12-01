@@ -6,6 +6,7 @@
 #   sh scripts/build-ios-testflight.sh --upload     # 导出后自动上传到 App Store Connect
 #   sh scripts/build-ios-testflight.sh --no-sign    # 只 archive 且 **不签名**（本地验证用，不可上传）
 #   BUILD_NUMBER=42 sh scripts/build-ios-testflight.sh --upload   # 指定构建号
+#   ALGER_MINI_PROFILE_UUID=<uuid> sh scripts/build-ios-testflight.sh
 #
 # --upload 从 ~/.config/alger-music/asc/config.plist 读取 KeyID、IssuerID、KeyPath。
 # ALGER_ASC_CONFIG 可指定另一份 plist；以下环境变量可覆盖本机配置：
@@ -18,7 +19,7 @@
 #   .artifacts/ios-archive/AlgerMusicMinimal.xcarchive   归档
 #   .artifacts/ios-export/AlgerMusicMinimal.ipa           可上传的包
 #
-# 依赖：Xcode（含完整 Xcode）、xcodegen、已登录的 Apple ID（Team 9SVGN86A32）。
+# 依赖：完整 Xcode、xcodegen、Mini 团队 MFMGY838LG 的分发签名。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -64,6 +65,9 @@ command -v xcodegen >/dev/null 2>&1 || {
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%y%m%d%H%M)}"
 # 签名团队：与 project.yml 的 DEVELOPMENT_TEAM 一致（导出选项要用）。
 TEAM_ID="${TEAM_ID:-MFMGY838LG}"
+MINI_BUNDLE_ID="com.alger.music.ios.minimal"
+MINI_CONTAINER="iCloud.com.alger.music.ios.minimal"
+PROFILE_UUID="${ALGER_MINI_PROFILE_UUID:-}"
 APP_DIR="$ROOT/native/ios/App"
 PROJECT="$APP_DIR/AlgerMusicMinimal.xcodeproj"
 ARCHIVE_DIR="$ROOT/.artifacts/ios-archive"
@@ -106,6 +110,10 @@ if [ "$NO_SIGN" -eq 1 ]; then
   echo ">> （未签名包不可上传；登录 Team 账号后重跑不带 --no-sign 即可导出 .ipa）"
   exit 0
 fi
+SIGNING_ARGS=(CODE_SIGN_STYLE=Automatic)
+if [ -n "$PROFILE_UUID" ]; then
+  SIGNING_ARGS=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=Apple Distribution" "PROVISIONING_PROFILE_SPECIFIER=$PROFILE_UUID")
+fi
 set +e
 xcodebuild archive \
   -project "$PROJECT" \
@@ -117,6 +125,7 @@ xcodebuild archive \
   -allowProvisioningUpdates \
   CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   DEVELOPMENT_TEAM="$TEAM_ID" \
+  "${SIGNING_ARGS[@]}" \
   > "$LOG" 2>&1
 code=$?
 set -e
@@ -129,7 +138,7 @@ fi
 
 APP_PLIST="$ARCHIVE_DIR/AlgerMusicMinimal.xcarchive/Products/Applications/AlgerMusicMinimal.app/Info.plist"
 ARCHIVED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PLIST")"
-if [ "$ARCHIVED_BUNDLE_ID" != "com.alger.music.ios.minimal" ]; then
+if [ "$ARCHIVED_BUNDLE_ID" != "$MINI_BUNDLE_ID" ]; then
   echo "错误：归档 Bundle ID 为 ${ARCHIVED_BUNDLE_ID}，拒绝导出或上传。" >&2
   exit 1
 fi
@@ -147,6 +156,8 @@ cat > "$EXPORT_PLIST" <<EOF
     <string>${TEAM_ID}</string>
     <key>signingStyle</key>
     <string>automatic</string>
+    <key>iCloudContainerEnvironment</key>
+    <string>Production</string>
     <key>stripSwiftSymbols</key>
     <true/>
     <key>uploadSymbols</key>
@@ -154,6 +165,12 @@ cat > "$EXPORT_PLIST" <<EOF
 </dict>
 </plist>
 EOF
+if [ -n "$PROFILE_UUID" ]; then
+  plutil -replace signingStyle -string manual "$EXPORT_PLIST"
+  plutil -insert signingCertificate -string "Apple Distribution" "$EXPORT_PLIST"
+  /usr/libexec/PlistBuddy -c 'Add :provisioningProfiles dict' "$EXPORT_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$MINI_BUNDLE_ID string $PROFILE_UUID" "$EXPORT_PLIST"
+fi
 
 rm -f "$EXPORT_DIR/AlgerMusicMinimal.ipa"
 set +e
@@ -173,6 +190,43 @@ fi
 
 IPA="$EXPORT_DIR/AlgerMusicMinimal.ipa"
 [ -f "$IPA" ] || { echo "产物缺失：${IPA}" >&2; exit 1; }
+
+VERIFY_DIR="$(mktemp -d "$EXPORT_DIR/verify.XXXXXX")"
+trap 'rm -rf -- "$VERIFY_DIR"' EXIT
+unzip -q "$IPA" -d "$VERIFY_DIR"
+MINI_APP="$VERIFY_DIR/Payload/AlgerMusicMinimal.app"
+codesign --verify --strict "$MINI_APP"
+codesign -d --entitlements - --xml "$MINI_APP" > "$VERIFY_DIR/signed.plist"
+security cms -D -i "$MINI_APP/embedded.mobileprovision" > "$VERIFY_DIR/profile.plist"
+
+require_plist_value() {
+  local plist="$1" key="$2" expected="$3" actual
+  actual="$(/usr/libexec/PlistBuddy -c "Print $key" "$plist" 2>/dev/null || true)"
+  if [ "$actual" != "$expected" ]; then
+    echo "IPA verification failed for $key in $(basename "$plist") (expected $expected)." >&2
+    exit 1
+  fi
+}
+require_plist_value "$MINI_APP/Info.plist" :CFBundleIdentifier "$MINI_BUNDLE_ID"
+require_plist_value "$MINI_APP/Info.plist" :CFBundleVersion "$BUILD_NUMBER"
+require_plist_value "$MINI_APP/Info.plist" :CFBundleShortVersionString \
+  "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PLIST")"
+for source in signed profile; do
+  entitlement_prefix=:
+  [ "$source" != profile ] || entitlement_prefix=:Entitlements:
+  entitlement_file="$VERIFY_DIR/$source.plist"
+  require_plist_value "$entitlement_file" "${entitlement_prefix}application-identifier" "$TEAM_ID.$MINI_BUNDLE_ID"
+  require_plist_value "$entitlement_file" "${entitlement_prefix}aps-environment" production
+  require_plist_value "$entitlement_file" "${entitlement_prefix}get-task-allow" false
+  require_plist_value "$entitlement_file" "${entitlement_prefix}com.apple.developer.icloud-container-identifiers:0" "$MINI_CONTAINER"
+  require_plist_value "$entitlement_file" "${entitlement_prefix}com.apple.developer.networking.wifi-info" true
+  if /usr/libexec/PlistBuddy -c "Print ${entitlement_prefix}com.apple.developer.icloud-container-identifiers:1" "$entitlement_file" >/dev/null 2>&1; then
+    echo "IPA verification found an additional iCloud container in $source entitlements." >&2
+    exit 1
+  fi
+done
+require_plist_value "$VERIFY_DIR/signed.plist" :com.apple.developer.icloud-services:0 CloudKit
+require_plist_value "$VERIFY_DIR/signed.plist" :com.apple.developer.icloud-container-environment Production
 echo ">> .ipa 就绪：${IPA}（构建号 ${BUILD_NUMBER}）"
 
 if [ "$UPLOAD" -eq 1 ]; then

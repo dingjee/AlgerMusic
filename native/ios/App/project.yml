@@ -12,20 +12,26 @@ packages:
 
 settings:
   base:
-    # 签名团队：**MFMGY838LG**（JI DING）。
-    # - Xcode 当前登录的账号属于该付费团队（isFreeProvisioningTeam=0）；
-    # - 钥匙串里已有该团队的 "Apple Distribution" 证书；
-    # - 9SVGN86A32（组织团队）在本机 Xcode **没有账号**，用它会报
-    #   "No Account for Team" / "No Team Found in Archive"。
+    # Mini signing team. See the iOS Mini TestFlight runbook in DEV.md.
     DEVELOPMENT_TEAM: MFMGY838LG
     SWIFT_VERSION: "5.9"
     CURRENT_PROJECT_VERSION: "1"
-    MARKETING_VERSION: "0.9.0"
+    MARKETING_VERSION: "0.9.1"
+    ALGER_APS_ENVIRONMENT: development
 
 targets:
   AlgerMusicMinimal:
     type: application
     platform: iOS
+    entitlements:
+      path: AlgerMusicMinimal.entitlements
+      properties:
+        aps-environment: $(ALGER_APS_ENVIRONMENT)
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.alger.music.ios.minimal
+        com.apple.developer.icloud-services:
+          - CloudKit
+        com.apple.developer.networking.wifi-info: true
     sources:
       - path: ../Sources/AlgerApp
       - path: Assets.xcassets
@@ -45,21 +51,35 @@ targets:
         # 后台播放（妈妈版的核心体验：锁屏也能听）
         UIBackgroundModes:
           - audio
+          - remote-notification
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.alger.music.ios.minimal.home-downloads
+        NSLocationWhenInUseUsageDescription: "用于识别家庭 Wi-Fi，让 iPhone 只在家中自动下载歌曲。"
         # 下载目录在 Documents/Downloads → 「文件」App 里能看到
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         # 第三方音源可能是 http（自用版再收紧）
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alger.music.ios.minimal
         CODE_SIGN_STYLE: Automatic
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "0.9.0"
+        MARKETING_VERSION: "0.9.1"
         # 构建号默认 1；TestFlight 构建由脚本用 CURRENT_PROJECT_VERSION=… 覆盖
         #（App Store Connect 要求构建号递增）。
         CURRENT_PROJECT_VERSION: "1"
@@ -74,6 +94,7 @@ targets:
         # 代价：归档元数据里 SigningIdentity/Team 为空，Organizer 会显示
         # "No Team Found in Archive" —— 上传改用 Transporter / altool 即可。
         Release:
+          ALGER_APS_ENVIRONMENT: production
           CODE_SIGN_STYLE: Automatic
           CODE_SIGN_IDENTITY: ""
           DEVELOPMENT_TEAM: MFMGY838LG

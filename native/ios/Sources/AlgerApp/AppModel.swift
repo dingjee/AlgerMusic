@@ -28,6 +28,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isStartingBridge = false
     @Published private(set) var fatalError: String?
     @Published private(set) var downloads: DownloadStore?
+    @Published private(set) var homeDownloadedTracks: [HomeDownloadedTrack] = []
     @Published private(set) var session: SessionSnapshot? {
         didSet {
             if oldValue?.account?.userId != session?.account?.userId ||
@@ -49,6 +50,7 @@ final class AppModel: ObservableObject {
 
     let player = PlayerController()
     let toasts = ToastCenter()
+    let homeDownloads = HomeDownloadSync()
 
     var mode: NetworkMode {
         if hasWiFi { return .wifi }
@@ -127,7 +129,14 @@ final class AppModel: ObservableObject {
             let connected = path.status == .satisfied
             let wifi = connected && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular)
             let cellular = connected && path.usesInterfaceType(.cellular)
-            DispatchQueue.main.async { self?.updatePath(wifi: wifi, cellular: cellular) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.updatePath(wifi: wifi, cellular: cellular)
+                Task {
+                    await self.homeDownloads.checkRunningNetwork(isOnWiFi: self.isOnDownloadWiFi)
+                    await self.syncHomeDownloads()
+                }
+            }
         }
         pathMonitor.start(queue: networkQueue)
     }
@@ -208,6 +217,9 @@ final class AppModel: ObservableObject {
                 downloads = store
                 downloadChanges = store.$tasks.map { $0.filter(\.isDone) }.removeDuplicates().sink { [weak self] _ in
                     self?.refreshLocalQueue()
+                    if self?.homeDownloads.pendingCount ?? 0 > 0 {
+                        Task { await self?.syncHomeDownloads() }
+                    }
                 }
                 observeDownloadErrors(store)
                 fatalError = nil
@@ -220,6 +232,7 @@ final class AppModel: ObservableObject {
                     }
                 }
                 await store.refresh()
+                await syncHomeDownloads()
             } catch {
                 fatalError = error.localizedDescription
                 toasts.show(error, needsAttention: true)
@@ -265,12 +278,19 @@ final class AppModel: ObservableObject {
                 self.downloads?.localURL(for: task).map { ($0.standardizedFileURL.path, task) }
             } ?? []
             let byPath = Dictionary(completed, uniquingKeysWith: { first, _ in first })
+            let homeTracks = snapshot.owned.compactMap { file in
+                HomeDownloadFiles.track(for: file).map { HomeDownloadedTrack(song: $0, file: file) }
+            }
+            if homeDownloadedTracks != homeTracks { homeDownloadedTracks = homeTracks }
+            let homeSongs = Dictionary(uniqueKeysWithValues: homeTracks.map { ($0.file, $0.song) })
             let items: [PlayerController.QueueItem] = snapshot.owned.map { url in
                 let task = byPath[url.standardizedFileURL.path]
-                return .local(Self.localSong(filename: url.deletingPathExtension().lastPathComponent, task: task), url: url)
+                let song = homeSongs[url] ??
+                    Self.localSong(filename: url.deletingPathExtension().lastPathComponent, task: task)
+                return .local(song, url: url)
             } + snapshot.shared.map(PlayerController.QueueItem.sharedFile)
             player.prepareLocalQueue(items)
-            if let id = requestedLocalID, let index = items.firstIndex(where: { $0.localID == id }) {
+            if let id = requestedLocalID, let index = player.queue.firstIndex(where: { $0.localID == id }) {
                 requestedLocalID = nil
                 player.play(at: index)
             }
@@ -292,7 +312,28 @@ final class AppModel: ObservableObject {
         playFromLocalQueue(id: url.standardizedFileURL.path)
     }
 
+    func playHomeDownload(_ track: HomeDownloadedTrack) {
+        playFromLocalQueue(id: track.file.standardizedFileURL.path)
+    }
+
+    func deleteDownload(_ task: DownloadTask) -> Bool {
+        guard let store = downloads, let directory = downloadsDirectory,
+              !task.isActive, store.tasks.contains(task) else {
+            toasts.show("下载记录已变更，请重试", level: .warning)
+            return false
+        }
+        do {
+            try store.deleteDownloadedFile(for: task, in: directory)
+            refreshLocalQueue()
+            return true
+        } catch {
+            toasts.show(error, needsAttention: true)
+            return false
+        }
+    }
+
     private func playFromLocalQueue(id: String) {
+        player.restoreLocalTrack(id: id)
         if let index = player.queue.firstIndex(where: { $0.localID == id }) {
             requestedLocalID = nil
             player.play(at: index)
@@ -382,13 +423,42 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(String(cellularBytes), forKey: "miniCellularBytes")
     }
 
+    func isOnDownloadWiFi() -> Bool {
+        let path = pathMonitor.currentPath
+        return path.status == .satisfied && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular)
+    }
+
+    @discardableResult
+    func syncHomeDownloads(waitForBridge: Bool = false) async -> Bool {
+        guard homeDownloads.homeNetwork != nil else { return false }
+        if waitForBridge {
+            for _ in 0..<20 {
+                if wifiService != nil || (hasNetworkStatus && !hasWiFi) { break }
+                do { try await Task.sleep(for: .milliseconds(100)) }
+                catch { return false }
+            }
+        }
+        guard let service = wifiService, let downloads, let directory = downloadsDirectory else { return false }
+        let saved = await homeDownloads.sync(with: service, store: downloads, downloads: directory,
+                                              excluding: excludedSources, isOnWiFi: isOnDownloadWiFi)
+        if saved { refreshLocalQueue() }
+        return saved
+    }
+
     func download(song: RemoteSong) async -> Bool {
         guard canDownload, let downloads else { return false }
+        if let directory = downloadsDirectory, homeDownloads.files.contains(song, in: directory) {
+            toasts.show("此曲目已下载", level: .success)
+            return false
+        }
+        guard homeDownloads.reserve(song.id) else { return false }
+        defer { homeDownloads.release(song.id) }
         return await downloads.enqueue(song: song, directory: downloadsDirectory?.path, excluding: excludedSources)
     }
 
     func retryDownload(id: Int64) async {
-        guard canDownload else { return }
+        guard canDownload, homeDownloads.reserve(id) else { return }
+        defer { homeDownloads.release(id) }
         await downloads?.retry(id: id, excluding: excludedSources)
     }
 

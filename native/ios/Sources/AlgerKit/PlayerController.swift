@@ -50,6 +50,22 @@ public final class PlayerController: ObservableObject {
         case sequential, shuffled
     }
 
+    public struct UpcomingTrack: Identifiable {
+        public enum ID: Hashable {
+            case local(String, nextCycle: Bool = false)
+            case temporary(UUID)
+            case position(Int)
+
+            public var canRemove: Bool {
+                if case .position = self { return false }
+                return true
+            }
+        }
+
+        public let id: ID
+        public let item: QueueItem
+    }
+
     public struct TemporaryAudio {
         public let url: URL
         public let sourceLabel: String
@@ -66,6 +82,7 @@ public final class PlayerController: ObservableObject {
     public typealias TemporaryCandidateResolver = @MainActor (RemoteSong) async throws -> [TemporaryAudio]
 
     private struct TemporaryTrack {
+        let id = UUID()
         let song: RemoteSong
         let resolve: TemporaryCandidateResolver
     }
@@ -100,6 +117,7 @@ public final class PlayerController: ObservableObject {
     private var localTime: Double = 0
     private var localWasPlaying = false
     private var localIndicesByID: [String: Int] = [:]
+    private var excludedLocalIDs: Set<String> = []
     private var shuffledIDs: [String] = []
     private var nextShuffledIDs: [String] = []
 
@@ -169,7 +187,19 @@ public final class PlayerController: ObservableObject {
     }
 
     public func prepareLocalQueue(_ items: [QueueItem]) {
+        let included = items.filter { item in
+            item.localID.map { !excludedLocalIDs.contains($0) } ?? true
+        }
+        updateLocalQueue(included, preservingShuffle: false)
+    }
+
+    public func restoreLocalTrack(id: String) {
+        excludedLocalIDs.remove(id)
+    }
+
+    private func updateLocalQueue(_ items: [QueueItem], preservingShuffle: Bool) {
         let selected = currentIndex.flatMap { queue.indices.contains($0) ? queue[$0].localID : nil }
+        let previousIndex = currentIndex
         let indices = Dictionary(items.enumerated().compactMap { index, entry in
             entry.localID.map { ($0, index) }
         }, uniquingKeysWith: { first, _ in first })
@@ -177,7 +207,19 @@ public final class PlayerController: ObservableObject {
         localIndicesByID = indices
         queue = items
         currentIndex = selected.flatMap { indices[$0] } ?? items.indices.first
-        if changed { resetShuffle() }
+        if changed {
+            if preservingShuffle, let previousIndex, !items.isEmpty {
+                if selected.flatMap({ indices[$0] }) == nil {
+                    currentIndex = previousIndex % items.count
+                }
+                let oldLast = shuffledIDs.last
+                shuffledIDs.removeAll { indices[$0] == nil }
+                nextShuffledIDs.removeAll { indices[$0] == nil }
+                if oldLast != shuffledIDs.last { prepareNextShuffle() }
+            } else {
+                resetShuffle()
+            }
+        }
         guard temporary.isEmpty else {
             if currentIndex.flatMap({ queue[$0].localID }) != selected { localTime = 0 }
             return
@@ -219,8 +261,14 @@ public final class PlayerController: ObservableObject {
     }
 
     public func upcomingTracks(limit: Int) -> [QueueItem] {
+        upcomingEntries(limit: limit).map(\.item)
+    }
+
+    public func upcomingEntries(limit: Int) -> [UpcomingTrack] {
         guard limit > 0 else { return [] }
-        let remoteTracks = temporary.dropFirst().prefix(limit).map { QueueItem.remote($0.song) }
+        let remoteTracks = temporary.dropFirst().prefix(limit).map {
+            UpcomingTrack(id: .temporary($0.id), item: .remote($0.song))
+        }
         guard remoteTracks.count < limit, let index = currentIndex, queue.indices.contains(index) else {
             return remoteTracks
         }
@@ -230,13 +278,40 @@ public final class PlayerController: ObservableObject {
         let count = min(limit - remoteTracks.count, queue.count - offset)
         guard order == .shuffled, let current = queue[index].localID,
               let position = shuffledIDs.firstIndex(of: current) else {
-            return remoteTracks + (0..<count).map { queue[(index + offset + $0) % queue.count] }
+            return remoteTracks + (0..<count).map { localEntry(at: (index + offset + $0) % queue.count) }
         }
         let ids = shuffledIDs.dropFirst(position + offset).prefix(count)
         let next = nextShuffledIDs.prefix(count - ids.count)
-        return remoteTracks + (Array(ids) + next).compactMap { id in
-            localIndicesByID[id].map { queue[$0] }
+        let currentCycle = ids.compactMap { id in
+            localIndicesByID[id].map { localEntry(at: $0) }
         }
+        let nextCycle = next.compactMap { id in
+            localIndicesByID[id].map { localEntry(at: $0, nextCycle: true) }
+        }
+        return remoteTracks + currentCycle + nextCycle
+    }
+
+    public func removeUpcoming(_ id: UpcomingTrack.ID) {
+        switch id {
+        case .local(let path, _):
+            guard let index = localIndicesByID[path], !temporary.isEmpty || index != currentIndex else { return }
+            excludedLocalIDs.insert(path)
+            var remaining = queue
+            remaining.remove(at: index)
+            updateLocalQueue(remaining, preservingShuffle: true)
+        case .temporary(let id):
+            guard let index = temporary.indices.dropFirst().first(where: { temporary[$0].id == id }) else { return }
+            temporary.remove(at: index)
+            temporaryCount = temporary.count
+        case .position:
+            break
+        }
+    }
+
+    private func localEntry(at index: Int, nextCycle: Bool = false) -> UpcomingTrack {
+        let item = queue[index]
+        let id = item.localID.map { UpcomingTrack.ID.local($0, nextCycle: nextCycle) } ?? .position(index)
+        return UpcomingTrack(id: id, item: item)
     }
 
     public func playNext() {

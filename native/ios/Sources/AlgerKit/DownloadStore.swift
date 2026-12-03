@@ -11,6 +11,7 @@ public final class DownloadStore: ObservableObject {
     @Published public private(set) var isLoading = false
     @Published public private(set) var lastError: String?
 
+    private var refreshRequested = false
     private let service: BridgeService
     private var observer: ((String, [String: Any]) -> Void)?
 
@@ -30,15 +31,21 @@ public final class DownloadStore: ObservableObject {
     }
 
     public func refresh() async {
-        guard !isLoading else { return }
+        if isLoading {
+            refreshRequested = true
+            return
+        }
         isLoading = true
         defer { isLoading = false }
-        do {
-            tasks = try await service.downloadTasks()
-            lastError = nil
-        } catch {
-            lastError = Self.describe(error)
-        }
+        repeat {
+            refreshRequested = false
+            do {
+                tasks = try await service.downloadTasks()
+                lastError = nil
+            } catch {
+                lastError = Self.describe(error)
+            }
+        } while refreshRequested && !Task.isCancelled
     }
 
     /// 入队下载（成功后刷新列表）。
@@ -68,14 +75,14 @@ public final class DownloadStore: ObservableObject {
     public func localURL(for task: DownloadTask) -> URL? {
         guard task.isDone, !task.path.isEmpty else { return nil }
         let url = URL(fileURLWithPath: task.path)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
+        if Self.isAvailable(url) { return url }
         guard let documentsIndex = url.pathComponents.lastIndex(of: "Documents"),
               let documents = try? ContainerPaths.downloadsDirectory().deletingLastPathComponent()
         else { return nil }
         let relative = url.pathComponents.dropFirst(documentsIndex + 1)
         guard !relative.isEmpty, !relative.contains("..") else { return nil }
         let current = relative.reduce(documents) { $0.appendingPathComponent($1) }
-        return FileManager.default.fileExists(atPath: current.path) ? current : nil
+        return Self.isAvailable(current) ? current : nil
     }
 
     public func deleteDownloadedFile(for task: DownloadTask, in directory: URL) throws {
@@ -83,7 +90,12 @@ public final class DownloadStore: ObservableObject {
         try Self.deleteOwnedFile(at: url, in: directory)
     }
 
-    static func deleteOwnedFile(at url: URL, in directory: URL) throws {
+    private static func isAvailable(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: LocalMusicLibrary.availabilityKeys) else { return false }
+        return LocalMusicLibrary.isAvailableLocally(values)
+    }
+
+    public static func deleteOwnedFile(at url: URL, in directory: URL) throws {
         let root = directory.resolvingSymlinksInPath().pathComponents
         let file = url.resolvingSymlinksInPath().pathComponents
         do {

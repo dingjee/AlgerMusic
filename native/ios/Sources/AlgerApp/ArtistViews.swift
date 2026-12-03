@@ -348,7 +348,8 @@ struct TrackArtistPage: View {
 @MainActor
 private func catalogSongRow(_ song: RemoteSong, model: AppModel) -> some View {
     SongRow(song: song) {
-        model.playTemporarily([song])
-        model.toasts.show("已加入临时曲目", level: .success)
+        if model.playTemporarily([song]), model.onlinePlayback?.songID != song.id {
+            model.toasts.show("已加入临时曲目", level: .success)
+        }
     }
 }

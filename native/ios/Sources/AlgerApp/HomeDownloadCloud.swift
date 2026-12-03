@@ -3,13 +3,12 @@ import CloudKit
 import Foundation
 
 enum HomeDownloadError: LocalizedError {
-    case noPhone, wrongNetwork, wifiPermission, invalidAudio
+    case noPhone, wrongNetwork, invalidAudio
 
     var errorDescription: String? {
         switch self {
-        case .noPhone: return "请先在 iPhone 的「媒体库 → iPad 送歌」设置家庭 Wi-Fi。"
-        case .wrongNetwork: return "请连接已设置的家庭 Wi-Fi。"
-        case .wifiPermission: return "请在系统设置中允许 Alger Music 在使用期间访问精确位置，以识别家庭 Wi-Fi。"
+        case .noPhone: return "请先在 iPhone 的「媒体库 → iPad 送歌」开启接收。"
+        case .wrongNetwork: return "等待 Wi-Fi 连接。"
         case .invalidAudio: return "没有可保存的完整录音，下次同步将重试。"
         }
     }
@@ -128,13 +127,13 @@ struct HomeDownloadCloud {
 
     private func fetch(_ id: CKRecord.ID) async throws -> CKRecord {
         let operation = CKFetchRecordsOperation(recordIDs: [id])
-        var record: CKRecord?
+        var record: Result<CKRecord, Error>?
         try await perform(operation) { finish in
-            operation.perRecordResultBlock = { _, result in record = try? result.get() }
+            operation.perRecordResultBlock = { _, result in record = result }
             operation.fetchRecordsResultBlock = finish
         }
         guard let record else { throw HomeDownloadError.noPhone }
-        return record
+        return try record.get()
     }
 
     private func save(_ record: CKRecord, policy: CKModifyRecordsOperation.RecordSavePolicy) async throws {

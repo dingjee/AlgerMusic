@@ -253,6 +253,7 @@ struct PlayerView: View {
     }
 
     private var title: String {
+        if let playback = player.onlinePlayback, playback.isLoading { return playback.title }
         if let playing = player.nowPlaying { return playing.title }
         if player.temporaryCount > 0 { return "正在加载曲目…" }
         if let index = player.currentIndex, player.queue.indices.contains(index) { return player.queue[index].title }
@@ -271,6 +272,18 @@ struct PlayerView: View {
             }
             if let label = player.nowPlaying?.sourceLabel, !label.isEmpty {
                 Text(label).font(ElderUI.captionFont).foregroundStyle(.secondary)
+            }
+            if let playback = player.onlinePlayback {
+                switch playback.stage {
+                case .finding: ProgressView("正在寻找音源…")
+                case .buffering: ProgressView("正在缓冲…")
+                case .playing, .paused: EmptyView()
+                case .failed(let message):
+                    Text("\(playback.title) · \(message)")
+                        .font(ElderUI.captionFont).foregroundStyle(.secondary)
+                    Button("重试播放") { model.retryOnlinePlayback() }
+                        .disabled(!model.canUseNetwork)
+                }
             }
             if player.temporaryCount > 0 {
                 Text("临时曲目 \(player.temporaryCount) 首").font(ElderUI.captionFont).foregroundStyle(.secondary)

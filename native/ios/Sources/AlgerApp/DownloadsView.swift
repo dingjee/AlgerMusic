@@ -14,7 +14,7 @@ struct DownloadsView: View {
                     List {
                         SharedFoldersRow()
                         HomeDownloadSettingsRow()
-                        HomeDownloadedTracks()
+                        LocalTracksRow()
                         Section("下载历史") {
                             if model.fatalError == nil { ProgressView() }
                             else { Text("下载历史暂不可用").foregroundStyle(.secondary) }
@@ -68,7 +68,7 @@ private struct DownloadLibrary: View {
         List {
             SharedFoldersRow()
             HomeDownloadSettingsRow()
-            HomeDownloadedTracks()
+            LocalTracksRow()
             Section("下载历史") {
                 let tasks = retainedTasks
                 let visible = showingFullHistory ? tasks : tasks.filter { !isHidden($0) }
@@ -81,6 +81,7 @@ private struct DownloadLibrary: View {
                 ForEach(visible) { task in
                     DownloadRow(
                         task: task,
+                        hasFile: store.localURL(for: task) != nil,
                         canRetry: model.canDownload,
                         onPlay: { model.playDownload(task) },
                         onRetry: { Task { await model.retryDownload(id: task.id) } }
@@ -130,7 +131,10 @@ private struct DownloadLibrary: View {
         } message: { task in
             Text(task.isDone ? "「\(task.name)」及其已下载文件会从媒体库删除。" : "「\(task.name)」的下载记录会从媒体库删除。")
         }
-        .refreshable { await store.refresh() }
+        .refreshable {
+            await store.refresh()
+            model.refreshLocalQueue()
+        }
     }
 
     private func isHidden(_ task: DownloadTask) -> Bool {
@@ -138,20 +142,58 @@ private struct DownloadLibrary: View {
     }
 }
 
-private struct HomeDownloadedTracks: View {
+private struct LocalTracksRow: View {
+    var body: some View {
+        NavigationLink {
+            LocalTracksView()
+        } label: {
+            Label("本机音乐", systemImage: "music.note")
+                .font(ElderUI.rowTitleFont)
+                .frame(minHeight: 44)
+        }
+    }
+}
+
+private struct LocalTracksView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var pendingDeletion: AppModel.OwnedTrack?
 
     var body: some View {
-        if !model.homeDownloadedTracks.isEmpty {
-            Section("来自 iPad") {
-                ForEach(model.homeDownloadedTracks) { track in
-                    Button { model.playHomeDownload(track) } label: {
-                        Label(track.song.name, systemImage: "play.circle")
-                            .font(ElderUI.rowTitleFont)
-                            .frame(minHeight: 44)
-                    }
-                }
+        List {
+            if model.ownedTracks.isEmpty {
+                Text("本机没有音乐文件").foregroundStyle(.secondary)
             }
+            ForEach(model.ownedTracks) { track in
+                Button { model.playOwned(track) } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(track.song.name).font(ElderUI.rowTitleFont)
+                            if track.fromIPad {
+                                Text("来自 iPad").font(ElderUI.captionFont).foregroundStyle(.secondary)
+                            }
+                        }
+                    } icon: {
+                        Image(systemName: "play.circle")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .miniRemoveAction("删除文件") { pendingDeletion = track }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle("本机音乐")
+        .task { model.refreshLocalQueue() }
+        .refreshable { model.refreshLocalQueue() }
+        .alert("删除音乐文件？", isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { track in
+            Button("删除文件", role: .destructive) { model.deleteOwned(track) }
+            Button("取消", role: .cancel) {}
+        } message: { track in
+            Text("「\(track.song.name)」将从本机和播放列表中删除。")
         }
     }
 }
@@ -160,6 +202,7 @@ private struct HomeDownloadedTracks: View {
 struct DownloadRow: View {
     @EnvironmentObject private var toasts: ToastCenter
     let task: DownloadTask
+    let hasFile: Bool
     let canRetry: Bool
     let onPlay: () -> Void
     let onRetry: () -> Void
@@ -171,6 +214,9 @@ struct DownloadRow: View {
                     .font(ElderUI.rowTitleFont)
                     .lineLimit(2)
                 TrackArtistLink(songID: task.id, artists: [RemoteArtist(id: 0, name: task.artist)])
+                if task.isDone && !hasFile {
+                    Text("本地文件已移走或删除").font(ElderUI.captionFont).foregroundStyle(.secondary)
+                }
                 if task.isActive && !needsRetry {
                     ProgressView(value: Double(task.percent) / 100)
                         .frame(height: 6)
@@ -187,7 +233,7 @@ struct DownloadRow: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("查看下载提示")
             }
-            if task.isDone {
+            if task.isDone && hasFile {
                 Button(action: onPlay) {
                     Image(systemName: "play.circle.fill").font(.system(size: 32))
                         .frame(minWidth: 44, minHeight: 44)
@@ -201,7 +247,7 @@ struct DownloadRow: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canRetry)
-                .accessibilityLabel("重试 \(task.name)")
+                .accessibilityLabel(task.isDone ? "重新下载 \(task.name)" : "重试 \(task.name)")
             } else {
                 ProgressView().frame(width: 32, height: 32)
             }
@@ -210,6 +256,6 @@ struct DownloadRow: View {
     }
 
     private var needsRetry: Bool {
-        task.isFailed || (task.status == "queued" && task.error != nil)
+        task.isFailed || (task.isDone && !hasFile) || (task.status == "queued" && task.error != nil)
     }
 }

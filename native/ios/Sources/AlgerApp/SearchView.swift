@@ -157,8 +157,9 @@ struct SearchView: View {
             if isSearching { ProgressView("搜索中…") }
             ForEach(results) { song in
                 SongRow(song: song, onPlay: {
-                    model.playTemporarily([song])
-                    model.toasts.show("已加入临时曲目", level: .success)
+                    if model.playTemporarily([song]), model.onlinePlayback?.songID != song.id {
+                        model.toasts.show("已加入临时曲目", level: .success)
+                    }
                 })
             }
         } header: {
@@ -210,10 +211,21 @@ struct SongRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(song.name).font(ElderUI.rowTitleFont).foregroundStyle(.primary).lineLimit(2)
                     Text(song.artistText).font(ElderUI.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                    if let playback = model.onlinePlayback, playback.songID == song.id {
+                        switch playback.stage {
+                        case .finding: Text("正在寻找音源…").foregroundStyle(.secondary)
+                        case .buffering: Text("正在缓冲…").foregroundStyle(.secondary)
+                        case .playing: Text("正在播放").foregroundStyle(.secondary)
+                        case .paused: Text("已暂停，点按继续").foregroundStyle(.secondary)
+                        case .failed: Text("播放失败，点按重试").foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(model.onlinePlayback?.songID == song.id && model.onlinePlayback?.isLoading == true)
             if model.canDownload {
                 Button {
                     Task {
@@ -236,7 +248,7 @@ struct SongRow: View {
                             defer { sending = false }
                             do {
                                 try await model.homeDownloads.send(song)
-                                model.toasts.show("已发送到 iPhone，等待家庭 Wi-Fi 下载", level: .success)
+                                model.toasts.show("已发送到 iPhone，连接 Wi-Fi 后下载", level: .success)
                             } catch {
                                 model.toasts.show(error, needsAttention: true)
                             }
@@ -372,8 +384,9 @@ private struct RecommendedTracks: View {
             if loadFinished && songs.isEmpty { Text("暂无曲目").foregroundStyle(.secondary) }
             ForEach(songs) { song in
                 SongRow(song: song) {
-                    model.playTemporarily([song])
-                    model.toasts.show("已加入临时曲目", level: .success)
+                    if model.playTemporarily([song]), model.onlinePlayback?.songID != song.id {
+                        model.toasts.show("已加入临时曲目", level: .success)
+                    }
                 }
             }
         }

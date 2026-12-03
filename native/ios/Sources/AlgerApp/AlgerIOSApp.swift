@@ -11,14 +11,14 @@ final class MiniAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshID, using: .main) { task in
             Task { @MainActor in
-                if self.model.homeDownloads.homeNetwork != nil { Self.scheduleHomeRefresh() }
+                if self.model.homeDownloads.isReceiving { Self.scheduleHomeRefresh() }
                 let work = Task { await self.syncInBackground() }
                 task.expirationHandler = { work.cancel() }
                 let result = await work.value
                 task.setTaskCompleted(success: result != .failed)
             }
         }
-        if model.homeDownloads.isPhone, model.homeDownloads.homeNetwork != nil {
+        if model.homeDownloads.isPhone, model.homeDownloads.isReceiving {
             application.registerForRemoteNotifications()
             Self.scheduleHomeRefresh()
         }
@@ -42,7 +42,7 @@ final class MiniAppDelegate: NSObject, UIApplicationDelegate {
     }
 
     private func syncInBackground() async -> UIBackgroundFetchResult {
-        guard model.homeDownloads.isPhone, model.homeDownloads.homeNetwork != nil else { return .noData }
+        guard model.homeDownloads.isPhone, model.homeDownloads.isReceiving else { return .noData }
         model.start(sharedFolderData: UserDefaults.standard.data(forKey: "sharedMusicFolderBookmarks") ?? Data())
         return await withTaskCancellationHandler {
             let downloaded = await model.syncHomeDownloads(waitForBridge: true)

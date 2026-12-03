@@ -288,6 +288,43 @@ final class MiniGuestTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedOnlineTapsKeepOneRequest() {
+        let song = RemoteSong(id: 1, name: "Track", artists: [],
+                              album: RemoteAlbum(id: 0, name: "", picUrl: ""), durationMs: 0)
+        let player = PlayerController()
+        XCTAssertTrue(player.enqueueTemporaryCandidates([song, song], deduplicate: true) { _ in
+            throw CancellationError()
+        })
+        XCTAssertFalse(player.enqueueTemporaryCandidates([song], deduplicate: true) { _ in
+            throw CancellationError()
+        })
+        XCTAssertEqual(player.onlinePlayback?.stage, .finding)
+        XCTAssertEqual(player.temporaryCount, 1)
+        player.stopRemotePlayback()
+        XCTAssertNil(player.onlinePlayback)
+    }
+
+    @MainActor
+    func testDeletingPlayingFileUpdatesQueueAndStopsThatTrack() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let files = try (1...2).map { id -> PlayerController.QueueItem in
+            let url = fixture.appendingPathComponent("\(id).mp3")
+            try Data([1]).write(to: url)
+            let song = RemoteSong(id: Int64(id), name: "\(id)", artists: [],
+                                  album: RemoteAlbum(id: 0, name: "", picUrl: ""), durationMs: 0)
+            return .local(song, url: url)
+        }
+        let player = PlayerController()
+        player.prepareLocalQueue(files)
+        player.play(at: 0)
+        player.removeDeletedLocalTrack(id: try XCTUnwrap(files[0].localID))
+        XCTAssertEqual(player.queue, [files[1]])
+        XCTAssertEqual(player.currentTrack, files[1])
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    @MainActor
     func testDownloadDeletionRemovesAnOwnedFileAndRejectsExternalPaths() throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture) }

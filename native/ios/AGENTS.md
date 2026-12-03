@@ -113,3 +113,12 @@ cargo test --manifest-path crates/alger-ffi/Cargo.toml
   `altool --upload-app`, no Organizer needed — preferred), or create a non-Xcode-managed
   App Store profile in the portal and set `CODE_SIGN_STYLE: Manual` +
   `PROVISIONING_PROFILE_SPECIFIER` (Xcode-managed profiles are rejected by manual signing).
+
+## Release follow-up after 1.1
+
+- Retire the temporary path-unification code in the next release. New transfers use the
+  same flat `Documents/Downloads` destination as direct downloads. Before removing the
+  legacy `From iPad/<id>` lookup, verify that a device upgrading directly from 0.9.1 can
+  still play and delete existing files and that migration preserves their metadata.
+- After TestFlight availability is verified, follow the local root `AGENTS.md` procedure
+  for recalculating the expiration and updating the existing calendar reminder.

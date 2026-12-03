@@ -90,7 +90,7 @@ private struct TopToast: ViewModifier {
         content
             .simultaneousGesture(TapGesture().onEnded {
                 if let focusedID { toasts.dismissOnFocusLoss(id: focusedID) }
-            }, including: focusedID == nil ? .none : .all)
+            }, including: focusedID == nil ? .subviews : .all)
             .overlay(alignment: .top) {
                 if let toast = toasts.current {
                     HStack(spacing: 8) {

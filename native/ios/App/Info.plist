@@ -33,8 +33,6 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>用于识别家庭 Wi-Fi，让 iPhone 只在家中自动下载歌曲。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

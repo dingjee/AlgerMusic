@@ -78,6 +78,16 @@ public final class PlayerController: ObservableObject {
         }
     }
 
+    public struct OnlinePlayback: Equatable {
+        public enum Stage: Equatable { case finding, buffering, playing, paused, failed(String) }
+
+        public let songID: Int64
+        public let title: String
+        public let stage: Stage
+
+        public var isLoading: Bool { stage == .finding || stage == .buffering }
+    }
+
     public typealias TemporaryResolver = @MainActor (RemoteSong) async throws -> TemporaryAudio
     public typealias TemporaryCandidateResolver = @MainActor (RemoteSong) async throws -> [TemporaryAudio]
 
@@ -96,6 +106,7 @@ public final class PlayerController: ObservableObject {
     @Published public private(set) var duration: Double = 0
     @Published public private(set) var lastError: String?
     @Published public private(set) var temporaryCount = 0
+    @Published public private(set) var onlinePlayback: OnlinePlayback?
     @Published public private(set) var order: PlaybackOrder = .sequential
 
     private let player = AVPlayer()
@@ -113,6 +124,7 @@ public final class PlayerController: ObservableObject {
     private var temporary: [TemporaryTrack] = []
     private var temporaryCandidates: ArraySlice<TemporaryAudio> = []
     private var temporaryLoad: Task<Void, Never>?
+    private var onlineDeadline = ContinuousClock.now
     private var previewFile: URL?
     private var localTime: Double = 0
     private var localWasPlaying = false
@@ -197,6 +209,14 @@ public final class PlayerController: ObservableObject {
         excludedLocalIDs.remove(id)
     }
 
+    public func removeDeletedLocalTrack(id: String) {
+        excludedLocalIDs.remove(id)
+        guard let index = localIndicesByID[id] else { return }
+        var remaining = queue
+        remaining.remove(at: index)
+        updateLocalQueue(remaining, preservingShuffle: true)
+    }
+
     private func updateLocalQueue(_ items: [QueueItem], preservingShuffle: Bool) {
         let selected = currentIndex.flatMap { queue.indices.contains($0) ? queue[$0].localID : nil }
         let previousIndex = currentIndex
@@ -242,8 +262,13 @@ public final class PlayerController: ObservableObject {
         enqueueTemporaryCandidates(songs) { [try await resolve($0)] }
     }
 
-    public func enqueueTemporaryCandidates(_ songs: [RemoteSong], resolve: @escaping TemporaryCandidateResolver) {
-        guard !songs.isEmpty else { return }
+    @discardableResult
+    public func enqueueTemporaryCandidates(
+        _ songs: [RemoteSong], deduplicate: Bool = false, resolve: @escaping TemporaryCandidateResolver
+    ) -> Bool {
+        var queued = Set(temporary.map { $0.song.id })
+        let songs = deduplicate ? songs.filter { queued.insert($0.id).inserted } : songs
+        guard !songs.isEmpty else { return false }
         let shouldStart = temporary.isEmpty
         if shouldStart {
             localTime = elapsed
@@ -252,6 +277,7 @@ public final class PlayerController: ObservableObject {
         temporary.append(contentsOf: songs.map { TemporaryTrack(song: $0, resolve: resolve) })
         temporaryCount = temporary.count
         if shouldStart { loadTemporary() }
+        return true
     }
 
     public func stopRemotePlayback() {
@@ -359,14 +385,17 @@ public final class PlayerController: ObservableObject {
     public func resume() {
         guard player.currentItem != nil else {
             if temporary.isEmpty, let index = currentIndex { play(at: index) }
-            else { wantsPlayback = true }
+            else {
+                wantsPlayback = true
+                if let track = temporary.first { setOnlinePlayback(track.song, .finding) }
+            }
             return
         }
         resumeAfterInterruption = false
         wantsPlayback = true
         activateAudioSession()
         player.play()
-        isPlaying = true
+        if temporary.isEmpty { isPlaying = true }
         updateStallWatch()
     }
 
@@ -375,6 +404,7 @@ public final class PlayerController: ObservableObject {
         wantsPlayback = false
         player.pause()
         isPlaying = false
+        if let track = temporary.first { setOnlinePlayback(track.song, .paused) }
         updateStallWatch()
     }
 
@@ -431,10 +461,13 @@ public final class PlayerController: ObservableObject {
         temporaryCandidates = []
         resetItem()
         guard let next = temporary.first else { return }
+        let deadline = ContinuousClock.now + .seconds(24)
+        onlineDeadline = deadline
+        setOnlinePlayback(next.song, .finding)
         wantsPlayback = true
         temporaryLoad = Task { [weak self] in
             do {
-                let candidates = try await next.resolve(next.song)
+                let candidates = try await Self.resolve(next, until: deadline)
                 guard let self, !Task.isCancelled else {
                     for candidate in candidates where candidate.preview {
                         try? FileManager.default.removeItem(at: candidate.url)
@@ -445,19 +478,22 @@ public final class PlayerController: ObservableObject {
                 await tryNextCandidate(for: next.song)
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                failTemporary(DownloadStore.describe(error))
+                failTemporary(next.song, message: DownloadStore.describe(error))
             }
         }
     }
 
     private func tryNextCandidate(for song: RemoteSong, seekTo time: Double = 0) async {
-        while !Task.isCancelled, let candidate = temporaryCandidates.popFirst() {
+        while !Task.isCancelled, ContinuousClock.now < onlineDeadline,
+              let candidate = temporaryCandidates.popFirst() {
             let asset = AVURLAsset(url: candidate.url, options: [AVURLAssetAllowsCellularAccessKey: false])
             do {
                 let expected = song.durationSeconds
-                try await verify(asset, expected: expected, preview: candidate.preview)
+                let timeout = min(.seconds(5), ContinuousClock.now.duration(to: onlineDeadline))
+                try await verify(asset, expected: expected, preview: candidate.preview, timeout: timeout)
                 try Task.checkCancellation()
                 if candidate.preview { previewFile = candidate.url }
+                setOnlinePlayback(song, wantsPlayback ? .buffering : .paused)
                 load(.remote(song), url: candidate.url, label: candidate.sourceLabel,
                      autoplay: wantsPlayback, seekTo: time, asset: asset)
                 return
@@ -466,10 +502,32 @@ public final class PlayerController: ObservableObject {
             }
         }
         guard !Task.isCancelled else { return }
-        failTemporary("没有可播放的完整音源，请重试")
+        let message = ContinuousClock.now >= onlineDeadline ? "播放连接超时，请重试" : "没有可播放的完整音源，请重试"
+        failTemporary(song, message: message)
     }
 
-    private func verify(_ asset: AVURLAsset, expected: Double, preview: Bool) async throws {
+    private static func resolve(_ track: TemporaryTrack, until deadline: ContinuousClock.Instant) async throws -> [TemporaryAudio] {
+        try await withThrowingTaskGroup(of: [TemporaryAudio].self) { group in
+            group.addTask {
+                let audio = try await track.resolve(track.song)
+                if Task.isCancelled {
+                    for candidate in audio where candidate.preview {
+                        try? FileManager.default.removeItem(at: candidate.url)
+                    }
+                    throw CancellationError()
+                }
+                return audio
+            }
+            group.addTask {
+                try await ContinuousClock().sleep(until: deadline)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? []
+        }
+    }
+
+    private func verify(_ asset: AVURLAsset, expected: Double, preview: Bool, timeout: Duration) async throws {
         try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -483,7 +541,7 @@ public final class PlayerController: ObservableObject {
                     else { throw URLError(.cannotDecodeContentData) }
                 }
                 group.addTask {
-                    try await Task.sleep(for: .seconds(8))
+                    try await Task.sleep(for: timeout)
                     asset.cancelLoading()
                     throw URLError(.timedOut)
                 }
@@ -493,8 +551,14 @@ public final class PlayerController: ObservableObject {
         } onCancel: { asset.cancelLoading() }
     }
 
-    private func failTemporary(_ message: String) {
+    private func setOnlinePlayback(_ song: RemoteSong, _ stage: OnlinePlayback.Stage) {
+        let playback = OnlinePlayback(songID: song.id, title: song.name, stage: stage)
+        if onlinePlayback != playback { onlinePlayback = playback }
+    }
+
+    private func failTemporary(_ song: RemoteSong, message: String) {
         advanceTemporary(autoplayLocal: localWasPlaying)
+        if temporary.isEmpty { setOnlinePlayback(song, .failed(message)) }
         reportError(message)
     }
 
@@ -515,6 +579,7 @@ public final class PlayerController: ObservableObject {
         temporary.removeAll()
         temporaryCandidates = []
         temporaryCount = 0
+        onlinePlayback = nil
     }
 
     private func handlePlaybackFailure(_ item: AVPlayerItem) {
@@ -522,6 +587,8 @@ public final class PlayerController: ObservableObject {
         if let track = temporary.first {
             let time = elapsed
             let autoplay = wantsPlayback
+            if hasStartedCurrentItem { onlineDeadline = ContinuousClock.now + .seconds(12) }
+            setOnlinePlayback(track.song, .finding)
             temporaryLoad?.cancel()
             resetItem()
             wantsPlayback = autoplay
@@ -577,7 +644,7 @@ public final class PlayerController: ObservableObject {
     }
 
     private func updateStallWatch() {
-        guard wantsPlayback, !temporary.isEmpty, player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+        guard wantsPlayback, let track = temporary.first, player.timeControlStatus != .playing,
               let item = player.currentItem
         else {
             stallWatch?.cancel()
@@ -585,8 +652,10 @@ public final class PlayerController: ObservableObject {
             return
         }
         guard stallWatch == nil else { return }
+        setOnlinePlayback(track.song, .buffering)
+        let timeout = hasStartedCurrentItem ? .seconds(10) : min(.seconds(6), ContinuousClock.now.duration(to: onlineDeadline))
         stallWatch = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(10)) }
+            do { try await Task.sleep(for: timeout) }
             catch { return }
             self?.handlePlaybackFailure(item)
         }
@@ -599,6 +668,7 @@ public final class PlayerController: ObservableObject {
         if rate > 0 {
             if !hasStartedCurrentItem { hasStartedCurrentItem = true }
             if !isPlaying { isPlaying = true }
+            if let track = temporary.first { setOnlinePlayback(track.song, .playing) }
         } else if player.timeControlStatus == .paused {
             isPlaying = false
         }

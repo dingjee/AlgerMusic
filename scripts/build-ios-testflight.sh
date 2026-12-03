@@ -219,7 +219,6 @@ for source in signed profile; do
   require_plist_value "$entitlement_file" "${entitlement_prefix}aps-environment" production
   require_plist_value "$entitlement_file" "${entitlement_prefix}get-task-allow" false
   require_plist_value "$entitlement_file" "${entitlement_prefix}com.apple.developer.icloud-container-identifiers:0" "$MINI_CONTAINER"
-  require_plist_value "$entitlement_file" "${entitlement_prefix}com.apple.developer.networking.wifi-info" true
   if /usr/libexec/PlistBuddy -c "Print ${entitlement_prefix}com.apple.developer.icloud-container-identifiers:1" "$entitlement_file" >/dev/null 2>&1; then
     echo "IPA verification found an additional iCloud container in $source entitlements." >&2
     exit 1

@@ -208,7 +208,7 @@ on owned fixture copies before removal.
 
 ### iPad → iPhone downloads (CloudKit)
 
-- The App ID needs iCloud+CloudKit, Push Notifications and Access Wi-Fi Information, with
+- The App ID needs iCloud+CloudKit and Push Notifications, with
   container `iCloud.com.alger.music.ios.minimal`. TestFlight uses the **production**
   CloudKit environment; regenerate profiles after capability changes.
 - Container record types `HomeDownloadPhone(deviceID String)` and
@@ -216,12 +216,13 @@ on owned fixture copies before removal.
   public grants disabled. Deploy schema changes Development → Production in CloudKit
   Console before uploading dependent builds.
 - Verify in the distribution signature: `icloud-services` contains CloudKit,
-  `icloud-container-identifiers` has the Mini container, `networking.wifi-info=true`,
+  `icloud-container-identifiers` has the Mini container,
   `aps-environment=production`.
-- Acceptance: on two devices with the same iCloud account, set the iPhone home Wi-Fi in
-  「媒体库 → iPad 送歌」, grant precise location, send from the iPad while the iPhone is away,
-  verify offline playback on a different Wi-Fi and again at home; repeat for dedup; test
-  foregrounded and locked (background refresh/silent pushes are opportunistic).
+- Acceptance: on two devices with the same iCloud account, enable receiving in the iPhone
+  Library, send from iPad, and verify on a second Wi-Fi with Location Services disabled.
+  Switch off Wi-Fi mid-download, reconnect, and verify a single offline-playable copy.
+  New transfers are saved flat in `Documents/Downloads`, and existing `From iPad/<id>`
+  tracks retain their original paths. Background refresh and silent pushes are opportunistic.
 
 ## Legacy iOS Tauri pipeline (frozen)
 
